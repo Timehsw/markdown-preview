@@ -50,7 +50,9 @@ fn interpolate(anchors: &[(usize, f32)], value: f32, reverse: bool) -> f32 {
 }
 impl App {
     pub(super) fn sync_editor(&mut self) {
-        let line = self.tab().edit.first();
+        let Some(line) = self.tab().edit.editor().map(Editor::first) else {
+            return;
+        };
         if line != self.tab().first {
             self.current().first = line;
             if self.mode() == ViewMode::Split {
@@ -66,8 +68,10 @@ impl App {
         }
     }
     fn jump(&mut self, line: usize) {
-        self.tab().edit.scroll(line);
-        self.current().first = self.tab().edit.first();
+        self.current().first = self.tab().edit.editor().map_or(line, |ed| {
+            ed.scroll(line);
+            ed.first()
+        });
     }
     fn scroll(&mut self, y: f32) {
         let y = y.clamp(0., self.renderer.max_preview_scroll);
@@ -85,34 +89,16 @@ impl App {
         }
     }
     fn recent(&mut self) {
-        unsafe {
-            if self.cfg.recent_files.is_empty() {
-                self.notice("暂无最近文件", false);
-                return;
-            }
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            for (i, p) in self.cfg.recent_files.iter().enumerate() {
-                let _ = AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(p.replace('&', "&&")));
-            }
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let id = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                Some(0),
-                self.hwnd,
-                None,
-            )
-            .0;
-            let _ = DestroyMenu(menu);
-            if id > 0 {
-                self.open(self.cfg.recent_files[id as usize - 1].clone().into());
-            }
+        let theme = ThemeKind::from_name(&self.cfg.theme);
+        match self
+            .renderer
+            .recent_menu(&self.cfg.recent_files, theme, self.dpi)
+        {
+            Ok(Some(i)) => self.open(self.cfg.recent_files[i].clone().into()),
+            Ok(None) => (),
+            Err(e) => self.notice(e, true),
         }
+        self.hover = None;
     }
     fn act(&mut self, hit: UiHit) {
         match hit {
@@ -137,9 +123,7 @@ impl App {
                     .add_filter("所有文件", &["*"])
                     .pick_files()
                 {
-                    for p in paths {
-                        self.open(p);
-                    }
+                    self.open_many(paths);
                 }
             }
             UiHit::BtnRecent => self.recent(),
@@ -151,12 +135,29 @@ impl App {
             UiHit::Theme(t) => {
                 self.cfg.theme = t.as_name().into();
                 unsafe {
-                    let _ = InvalidateRect(Some(self.tab().edit.hwnd), None, true);
+                    if let Some(ed) = self.tab().edit.editor() {
+                        let _ = InvalidateRect(Some(ed.hwnd), None, true);
+                    }
                 }
             }
             UiHit::BtnUpdate => maintenance::check(true),
+            UiHit::Minimize | UiHit::Maximize | UiHit::CloseWindow => unsafe {
+                let command = match hit {
+                    UiHit::Minimize => SC_MINIMIZE,
+                    UiHit::Maximize if IsZoomed(self.hwnd).as_bool() => SC_RESTORE,
+                    UiHit::Maximize => SC_MAXIMIZE,
+                    _ => SC_CLOSE,
+                };
+                let _ = PostMessageW(
+                    Some(self.hwnd),
+                    WM_SYSCOMMAND,
+                    WPARAM(command as usize),
+                    LPARAM(0),
+                );
+                return;
+            },
             UiHit::TocItem(i) => {
-                if let Some(toc) = self.tab().doc.toc.get(i) {
+                if let Some(toc) = self.tab().doc.as_ref().and_then(|doc| doc.toc.get(i)) {
                     let line = toc.line;
                     let y = self
                         .renderer
@@ -226,7 +227,8 @@ impl App {
             }
             return true;
         }
-        let editing = GetFocus() == self.tab().edit.hwnd;
+        let editor = self.tab().edit.editor().filter(|ed| GetFocus() == ed.hwnd);
+        let editing = editor.is_some();
         if ctrl {
             match key {
                 78 => self.act(UiHit::BtnNew),
@@ -242,15 +244,15 @@ impl App {
                     self.select((self.active + if shift { n - 1 } else { 1 }) % n);
                 }
                 86 if editing => match images::paste(self.tab().path.as_deref()) {
-                    Ok(Some(md)) => self.tab().edit.replace(&md),
+                    Ok(Some(md)) => editor.unwrap().replace(&md),
                     Ok(None) => return false,
                     Err(e) => self.notice(e, true),
                 },
-                65 | 66 | 73 if editing => return self.tab().edit.shortcut(key, shift),
+                65 | 66 | 73 if editing => return editor.unwrap().shortcut(key, shift),
                 _ => return false,
             }
         } else if editing && key == 9 {
-            return self.tab().edit.shortcut(key, shift);
+            return editor.unwrap().shortcut(key, shift);
         } else if !editing && self.mode() != ViewMode::Edit {
             let y = self.tab().scroll;
             let page = self.height as f32 / self.scale() - TOP_CHROME_H - STATUSBAR_H;
@@ -314,10 +316,12 @@ impl App {
                         .to_string_lossy()
                         .to_lowercase();
                     match ext.as_str() {
-                        "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp" | "tif" | "tiff" => self
-                            .tab()
-                            .edit
-                            .replace(&images::reference(&path, self.tab().path.as_deref())),
+                        "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp" | "tif" | "tiff" => {
+                            let md = images::reference(&path, self.tab().path.as_deref());
+                            if let Some(ed) = self.mount_editor() {
+                                ed.replace(&md);
+                            }
+                        }
                         "md" | "markdown" | "mdown" | "mkd" | "txt" => self.open(path),
                         _ => self.notice("不支持此文件类型", true),
                     }
@@ -328,7 +332,7 @@ impl App {
                 let steps = (wp.0 >> 16) as i16 as f32 / 120.;
                 if self.light.is_some() {
                     self.zoom(1.15f32.powf(steps));
-                } else if y < TABBAR_H {
+                } else if (TOOLBAR_H..TOP_CHROME_H).contains(&y) {
                     self.tabs_x =
                         (self.tabs_x - steps * 100.).clamp(0., self.renderer.max_tab_scroll);
                 } else if self.panes().toc_rect.is_some_and(|r| r.contains(x, y)) {
@@ -341,6 +345,16 @@ impl App {
                 }
             }
             WM_MOUSEMOVE => {
+                let old = self.hover;
+                if old.is_none() {
+                    let mut tracker = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as _,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        ..Default::default()
+                    };
+                    let _ = TrackMouseEvent(&mut tracker);
+                }
                 self.hover = Some((x, y));
                 self.drag_to(x, y);
                 let cursor = match self.renderer.hit_test(x, y) {
@@ -350,7 +364,12 @@ impl App {
                     None => IDC_ARROW,
                 };
                 SetCursor(LoadCursorW(None, cursor).ok());
+                if self.drag.is_none() && self.renderer.same_hover(old, self.hover) {
+                    return Some(LRESULT(0));
+                }
             }
+            // WM_MOUSELEAVE / WM_NCMOUSELEAVE
+            0x02a3 | 0x02a2 => self.hover = None,
             WM_LBUTTONDOWN => {
                 let hit = self.renderer.hit_test(x, y);
                 self.drag = match hit {

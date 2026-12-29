@@ -1,25 +1,28 @@
+pub mod recent;
+mod strip;
 use crate::markdown::{AlertKind, ColAlign, InlineSpan, MdBlock, ParsedDoc};
 use crate::mermaid::{layout_mermaid, DiagramScene, EdgeStyle, FRect, NodeShape, SpecialNode};
 use crate::theme::{rgb, rgba, Palette, ThemeKind};
 use crate::updater::UpdateInfo;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, GENERIC_READ, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING,
-    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
     D2D1_DASH_STYLE_DASH, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -41,7 +44,9 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub const TABBAR_H: f32 = 34.0;
-pub const TOOLBAR_H: f32 = 40.0;
+pub const TOOLBAR_H: f32 = 44.0;
+pub const CAPTION_W: f32 = 46.0;
+const UPDATE_AREA: f32 = 134.0;
 pub const TOP_CHROME_H: f32 = TABBAR_H + TOOLBAR_H;
 pub const STATUSBAR_H: f32 = 24.0;
 pub const TOC_W: f32 = 224.0;
@@ -112,6 +117,9 @@ pub enum UpdateModalState {
 
 #[derive(Debug, Clone)]
 pub enum UiHit {
+    Minimize,
+    Maximize,
+    CloseWindow,
     TabSelect(u64),
     TabClose(u64),
     TabAdd,
@@ -248,7 +256,20 @@ pub struct DocLayout {
     pub total_height: f32,
     pub heading_offsets: HashMap<String, f32>,
     pub line_anchors: Vec<(usize, f32)>,
+    background: Vec<LayoutItem>,
+    window: (f32, f32),
     items: Vec<LayoutItem>,
+}
+
+// Keep absolute paragraph positions for precise TOC and scroll synchronization, but
+// retain costly DirectWrite objects only within two screens of a long document.
+fn layout_window(blocks: usize, top: f32, height: f32) -> (f32, f32) {
+    if blocks <= 128 {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else {
+        let margin = (height * 2.0).max(512.0);
+        (top - margin, top + height + margin)
+    }
 }
 
 pub struct PaintState<'a> {
@@ -392,9 +413,9 @@ pub fn compute_pane_geometry(
 pub struct NativeRenderer {
     d2d_factory: ID2D1Factory,
     dwrite: IDWriteFactory,
-    wic: Option<IWICImagingFactory>,
+    wic: OnceCell<Option<IWICImagingFactory>>,
     dashed_stroke: ID2D1StrokeStyle,
-    rt: Option<ID2D1HwndRenderTarget>,
+    rt: Option<ID2D1DCRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     // Cached UI text formats
     fmt_ui: IDWriteTextFormat,
@@ -407,6 +428,7 @@ pub struct NativeRenderer {
     pub doc_layout: Option<DocLayout>,
     mermaid_cache: HashMap<u64, Arc<DiagramScene>>,
     images: HashMap<String, CachedImage>,
+    remote_sizes: HashMap<String, (f32, f32)>,
     remote_downloads: Arc<Mutex<HashMap<String, Result<Vec<u8>, ()>>>>,
     // Last frame interactive hit zones
     ui_hits: Vec<HitZone>,
@@ -428,9 +450,6 @@ impl NativeRenderer {
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("初始化 DirectWrite 失败：{e}"))?;
-
-            let wic: Option<IWICImagingFactory> =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
 
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND,
@@ -460,7 +479,7 @@ impl NativeRenderer {
             Ok(Self {
                 d2d_factory,
                 dwrite,
-                wic,
+                wic: OnceCell::new(),
                 dashed_stroke,
                 rt: None,
                 brush: None,
@@ -473,6 +492,7 @@ impl NativeRenderer {
                 doc_layout: None,
                 mermaid_cache: HashMap::new(),
                 images: HashMap::new(),
+                remote_sizes: HashMap::new(),
                 remote_downloads: Arc::new(Mutex::new(HashMap::new())),
                 ui_hits: Vec::with_capacity(64),
                 preview_hits: Vec::with_capacity(32),
@@ -486,71 +506,69 @@ impl NativeRenderer {
         }
     }
 
-    pub fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: f32) {
-        if let Some(ref rt) = self.rt {
-            unsafe {
-                let _ = rt.Resize(&D2D_SIZE_U {
-                    width: phys_w.max(1),
-                    height: phys_h.max(1),
-                });
-                rt.SetDpi(dpi, dpi);
-            }
-        }
+    /// Release the full-resolution back buffer and device resources when minimized.
+    /// The document and its measured scroll anchors survive until the next paint.
+    pub fn suspend(&mut self) {
+        self.images.clear();
+        self.brush = None;
+        self.rt = None;
+    }
+
+    fn imaging_factory(&self) -> Option<IWICImagingFactory> {
+        self.wic
+            .get_or_init(|| unsafe {
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+            })
+            .clone()
     }
 
     pub fn clear_image_cache(&mut self) {
         self.images.clear();
+        self.remote_sizes.clear();
+        self.mermaid_cache.clear();
         self.doc_layout = None;
     }
 
-    fn ensure_target(
-        &mut self,
-        hwnd: HWND,
-        phys_w: u32,
-        phys_h: u32,
-        dpi: f32,
-    ) -> Result<(), String> {
+    fn ensure_target(&mut self, dpi: f32) -> Result<(), String> {
         if self.rt.is_some() {
             return Ok(());
         }
+        let (rt, brush) = self.new_surface(dpi)?;
+        self.images.clear();
+        self.rt = Some(rt);
+        self.brush = Some(brush);
+        Ok(())
+    }
+
+    fn new_surface(&self, dpi: f32) -> Result<(ID2D1DCRenderTarget, ID2D1SolidColorBrush), String> {
         unsafe {
             // Use SOFTWARE render target so NVIDIA/AMD discrete 3D driver pools (~45 MB) are never loaded!
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    // HWND is opaque. Image sources still use premultiplied alpha.
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
                 },
                 dpiX: dpi,
                 dpiY: dpi,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: Default::default(),
             };
-            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd,
-                pixelSize: D2D_SIZE_U {
-                    width: phys_w.max(1),
-                    height: phys_h.max(1),
-                },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-            };
             let rt = self
                 .d2d_factory
-                .CreateHwndRenderTarget(&props, &hwnd_props)
-                .map_err(|e| format!("创建 Direct2D HwndRenderTarget 失败：{e}"))?;
+                .CreateDCRenderTarget(&props)
+                .map_err(|e| format!("创建 Direct2D 画布失败：{e}"))?;
             let brush = rt
                 .CreateSolidColorBrush(&rgb(0x000000), None)
                 .map_err(|e| format!("创建画刷失败：{e}"))?;
-            self.images.clear();
-            self.rt = Some(rt);
-            self.brush = Some(brush);
+            Ok((rt, brush))
         }
-        Ok(())
     }
 
     fn tab_width(&self, tab: &TabBarEntry) -> f32 {
         let w = unsafe { measure_single_line_width(&self.dwrite, &self.fmt_ui_bold, &tab.name) };
-        (w + if tab.dirty { 52.0 } else { 41.0 }).clamp(92.0, 216.0)
+        (w + 62.0).clamp(114.0, 240.0)
     }
 
     pub fn reveal_tab(&self, tabs: &[TabBarEntry], width: f32, scroll: f32) -> f32 {
@@ -561,11 +579,24 @@ impl NativeRenderer {
         for tab in tabs {
             let end = x + self.tab_width(tab) + 4.0;
             if tab.active {
-                return scroll.min(x).max(end - width + 50.0);
+                return scroll.min(x).max(end - width + 50.0 + UPDATE_AREA);
             }
             x = end;
         }
         0.0
+    }
+
+    pub fn same_hover(&self, before: Option<(f32, f32)>, after: Option<(f32, f32)>) -> bool {
+        let zone = |point: Option<(f32, f32)>| {
+            point.and_then(|(x, y)| {
+                self.ui_hits
+                    .iter()
+                    .rev()
+                    .chain(self.preview_hits.iter().rev())
+                    .position(|z| z.rect.contains(x, y))
+            })
+        };
+        zone(before) == zone(after)
     }
 
     pub fn hit_test(&self, x_dip: f32, y_dip: f32) -> Option<UiHit> {
@@ -585,13 +616,31 @@ impl NativeRenderer {
 
     pub fn paint(
         &mut self,
-        hwnd: HWND,
+        dc: windows::Win32::Graphics::Gdi::HDC,
         phys_w: u32,
         phys_h: u32,
         dpi: f32,
         st: &PaintState<'_>,
     ) -> Result<(), String> {
-        self.ensure_target(hwnd, phys_w, phys_h, dpi)?;
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(self.notify_hwnd) }.as_bool()
+        {
+            return Ok(());
+        }
+        self.ensure_target(dpi)?;
+        unsafe {
+            let rt = self.rt.as_ref().unwrap();
+            rt.SetDpi(dpi, dpi);
+            rt.BindDC(
+                dc,
+                &windows::Win32::Foundation::RECT {
+                    left: 0,
+                    top: 0,
+                    right: phys_w as i32,
+                    bottom: phys_h as i32,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        }
         self.harvest_remote_images();
 
         self.ui_hits.clear();
@@ -616,8 +665,16 @@ impl NativeRenderer {
                 None => true,
             };
             if need_rebuild {
-                self.doc_layout = Some(self.build_doc_layout(st.doc, st.doc_rev, st.palette, pr.w));
+                // Free old DirectWrite layouts before, not after, allocating their replacements.
+                self.doc_layout = None;
+                let window = layout_window(st.doc.blocks.len(), st.preview_scroll_y, pr.h);
+                self.doc_layout =
+                    Some(self.build_doc_layout(st.doc, st.doc_rev, st.palette, pr.w, window));
+                self.mermaid_cache
+                    .retain(|_, scene| Arc::strong_count(scene) > 1);
             }
+        } else if self.doc_layout.is_some() {
+            self.clear_image_cache();
         }
 
         let rt = self.rt.as_ref().unwrap().clone();
@@ -703,9 +760,7 @@ impl NativeRenderer {
 
             if rt.EndDraw(None, None).is_err() {
                 // D2DERR_RECREATE_TARGET: drop target so next WM_PAINT recreates cleanly
-                self.rt = None;
-                self.brush = None;
-                self.images.clear();
+                self.suspend();
             }
         }
 
@@ -716,14 +771,14 @@ impl NativeRenderer {
 
     unsafe fn draw_tabbar(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: &PaintState<'_>,
     ) {
         let pal = st.palette;
         let bar = FRect {
             x: 0.0,
-            y: 0.0,
+            y: TOOLBAR_H,
             w: st.width_dip,
             h: TABBAR_H,
         };
@@ -732,17 +787,17 @@ impl NativeRenderer {
             rt,
             brush,
             0.0,
-            TABBAR_H - 0.5,
+            TOP_CHROME_H - 0.5,
             st.width_dip,
-            TABBAR_H - 0.5,
+            TOP_CHROME_H - 0.5,
             1.0,
             pal.chrome_border,
         );
 
-        let add_area_w = 36.0;
+        let add_area_w = 36.0 + UPDATE_AREA;
         let list_clip = FRect {
             x: 6.0,
-            y: 0.0,
+            y: TOOLBAR_H,
             w: (st.width_dip - add_area_w - 10.0).max(40.0),
             h: TABBAR_H,
         };
@@ -755,7 +810,7 @@ impl NativeRenderer {
             total_tabs_w += tab_w + 4.0;
             let tr = FRect {
                 x: cur_x,
-                y: 4.0,
+                y: TOOLBAR_H + 4.0,
                 w: tab_w,
                 h: TABBAR_H - 4.0,
             };
@@ -795,34 +850,29 @@ impl NativeRenderer {
                     1.0,
                     pal.chrome_border,
                 );
-                // Active top accent bar
-                fill_rect(
-                    rt,
-                    brush,
-                    FRect {
-                        x: tr.x + 2.0,
-                        y: tr.y,
-                        w: tr.w - 4.0,
-                        h: 2.5,
-                    },
-                    pal.accent,
-                );
             } else if hovered {
                 fill_round_rect(rt, brush, tr, 6.0, pal.tab_hover_bg);
             }
 
-            let mut label_x = tr.x + 10.0;
+            let label_x = tr.x + 31.0;
             if tab.dirty {
                 fill_ellipse(
                     rt,
                     brush,
-                    label_x + 3.0,
+                    tr.x + 17.0,
                     tr.y + tr.h * 0.5,
                     3.5,
                     3.5,
                     pal.dirty_dot,
                 );
-                label_x += 11.0;
+            } else {
+                Self::tab_icon(
+                    rt,
+                    brush,
+                    tr.x + 9.,
+                    tr.y + 7.,
+                    if tab.active { pal.accent } else { pal.ui_muted },
+                );
             }
 
             let close_r = FRect {
@@ -914,11 +964,11 @@ impl NativeRenderer {
         rt.PopAxisAlignedClip();
 
         // '+' new tab button positioned right after last visible tab (clamped to right edge)
-        let add_x =
-            (8.0 + total_tabs_w - st.tab_scroll_x).clamp(8.0, (st.width_dip - 34.0).max(8.0));
+        let add_x = (8.0 + total_tabs_w - st.tab_scroll_x)
+            .clamp(8.0, (st.width_dip - 34.0 - UPDATE_AREA).max(8.0));
         let add_r = FRect {
             x: add_x,
-            y: 5.0,
+            y: TOOLBAR_H + 5.0,
             w: 25.0,
             h: 25.0,
         };
@@ -936,348 +986,9 @@ impl NativeRenderer {
         });
     }
 
-    unsafe fn draw_toolbar(
-        &mut self,
-        rt: &ID2D1HwndRenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        st: &PaintState<'_>,
-    ) {
-        let pal = st.palette;
-        let y0 = TABBAR_H;
-        fill_rect(
-            rt,
-            brush,
-            FRect {
-                x: 0.0,
-                y: y0,
-                w: st.width_dip,
-                h: TOOLBAR_H,
-            },
-            pal.toolbar_bg,
-        );
-        draw_line(
-            rt,
-            brush,
-            0.0,
-            y0 + TOOLBAR_H - 0.5,
-            st.width_dip,
-            y0 + TOOLBAR_H - 0.5,
-            1.0,
-            pal.chrome_border,
-        );
-
-        let btn_y = y0 + 6.0;
-        let btn_h = 28.0;
-        let mut x = 10.0;
-
-        // Brand badge
-        let badge_r = FRect {
-            x,
-            y: y0 + 9.0,
-            w: 22.0,
-            h: 22.0,
-        };
-        fill_round_rect(rt, brush, badge_r, 6.0, pal.accent);
-        draw_centered_text(rt, brush, &self.fmt_ui_bold, "M", badge_r, rgb(0xFFFFFF));
-        x += 28.0;
-        draw_clipped_text(
-            rt,
-            brush,
-            &self.fmt_ui_bold,
-            "MarkLite",
-            FRect {
-                x,
-                y: y0 + 11.0,
-                w: 58.0,
-                h: 20.0,
-            },
-            pal.ui_text,
-        );
-        x += 62.0;
-        draw_line(
-            rt,
-            brush,
-            x,
-            y0 + 11.0,
-            x,
-            y0 + 29.0,
-            1.0,
-            pal.chrome_border,
-        );
-        x += 8.0;
-
-        // Left action buttons
-        x = self.draw_tb_btn(
-            rt,
-            brush,
-            st,
-            x,
-            btn_y,
-            44.0,
-            btn_h,
-            "新建",
-            false,
-            UiHit::BtnNew,
-        );
-        x = self.draw_tb_btn(
-            rt,
-            brush,
-            st,
-            x,
-            btn_y,
-            44.0,
-            btn_h,
-            "打开",
-            false,
-            UiHit::BtnOpen,
-        );
-        x -= 3.0;
-        x = self.draw_tb_btn(
-            rt,
-            brush,
-            st,
-            x,
-            btn_y,
-            20.0,
-            btn_h,
-            "▾",
-            false,
-            UiHit::BtnRecent,
-        );
-        x += 2.0;
-        x = self.draw_tb_btn(
-            rt,
-            brush,
-            st,
-            x,
-            btn_y,
-            44.0,
-            btn_h,
-            "保存",
-            false,
-            UiHit::BtnSave,
-        );
-        let _ = self.draw_tb_btn(
-            rt,
-            brush,
-            st,
-            x,
-            btn_y,
-            52.0,
-            btn_h,
-            "另存为",
-            false,
-            UiHit::BtnSaveAs,
-        );
-
-        // Right update button
-        let upd_text = if st.has_update_badge {
-            "发现新版本"
-        } else {
-            &format!("检查更新 v{}", st.version)
-        };
-        let upd_w = measure_single_line_width(&self.dwrite, &self.fmt_ui, upd_text)
-            + if st.has_update_badge { 28.0 } else { 20.0 };
-        let upd_r = FRect {
-            x: (st.width_dip - upd_w - 10.0).max(460.0),
-            y: btn_y,
-            w: upd_w,
-            h: btn_h,
-        };
-        let upd_hover = st.hover_pos.is_some_and(|(hx, hy)| upd_r.contains(hx, hy));
-        fill_round_rect(
-            rt,
-            brush,
-            upd_r,
-            6.0,
-            if upd_hover {
-                pal.btn_hover
-            } else {
-                pal.seg_active_bg
-            },
-        );
-        stroke_round_rect(rt, brush, upd_r, 6.0, 1.0, pal.chrome_border);
-        if st.has_update_badge {
-            fill_ellipse(
-                rt,
-                brush,
-                upd_r.x + 11.0,
-                upd_r.y + btn_h * 0.5,
-                3.5,
-                3.5,
-                pal.update_green,
-            );
-            draw_centered_text(
-                rt,
-                brush,
-                &self.fmt_ui_bold,
-                upd_text,
-                FRect {
-                    x: upd_r.x + 14.0,
-                    y: upd_r.y,
-                    w: upd_r.w - 16.0,
-                    h: upd_r.h,
-                },
-                pal.update_green,
-            );
-        } else {
-            draw_centered_text(rt, brush, &self.fmt_ui, upd_text, upd_r, pal.ui_text);
-        }
-        self.ui_hits.push(HitZone {
-            rect: upd_r,
-            hit: UiHit::BtnUpdate,
-        });
-
-        // Center controls: [目录]  [同屏|预览|编辑]  [GitHub|纸质]
-        let center_total_w = 46.0 + 8.0 + 132.0 + 8.0 + 106.0;
-        let mut cx = ((st.width_dip - center_total_w) * 0.5).max(348.0);
-        if cx + center_total_w + 8.0 > upd_r.x {
-            cx = (upd_r.x - center_total_w - 8.0).max(320.0);
-        }
-
-        cx = self.draw_tb_btn(
-            rt,
-            brush,
-            st,
-            cx,
-            btn_y,
-            46.0,
-            btn_h,
-            "目录",
-            st.toc_visible,
-            UiHit::BtnToc,
-        );
-        cx += 4.0;
-
-        // View mode segmented control
-        let seg1 = FRect {
-            x: cx,
-            y: btn_y + 1.0,
-            w: 132.0,
-            h: 26.0,
-        };
-        fill_round_rect(rt, brush, seg1, 6.0, pal.seg_track_bg);
-        stroke_round_rect(rt, brush, seg1, 6.0, 1.0, pal.chrome_border);
-        let modes = [
-            ("同屏", ViewMode::Split),
-            ("预览", ViewMode::Preview),
-            ("编辑", ViewMode::Edit),
-        ];
-        for (i, (lbl, m)) in modes.iter().enumerate() {
-            let item_r = FRect {
-                x: seg1.x + 2.0 + i as f32 * 43.0,
-                y: seg1.y + 2.0,
-                w: 42.0,
-                h: 22.0,
-            };
-            let active = st.view_mode == *m;
-            if active {
-                fill_round_rect(rt, brush, item_r, 4.5, pal.seg_active_bg);
-            }
-            draw_centered_text(
-                rt,
-                brush,
-                if active {
-                    &self.fmt_ui_bold
-                } else {
-                    &self.fmt_ui
-                },
-                lbl,
-                item_r,
-                if active { pal.accent } else { pal.ui_muted },
-            );
-            self.ui_hits.push(HitZone {
-                rect: item_r,
-                hit: UiHit::ViewMode(*m),
-            });
-        }
-        cx += 132.0 + 8.0;
-
-        // Theme segmented control
-        let seg2 = FRect {
-            x: cx,
-            y: btn_y + 1.0,
-            w: 112.0,
-            h: 26.0,
-        };
-        fill_round_rect(rt, brush, seg2, 6.0, pal.seg_track_bg);
-        stroke_round_rect(rt, brush, seg2, 6.0, 1.0, pal.chrome_border);
-        let themes = [("GitHub", ThemeKind::GitHub), ("纸质", ThemeKind::Paper)];
-        for (i, (lbl, tk)) in themes.iter().enumerate() {
-            let item_r = FRect {
-                x: seg2.x + 2.0 + i as f32 * 54.0,
-                y: seg2.y + 2.0,
-                w: 54.0,
-                h: 22.0,
-            };
-            let active = pal.kind == *tk;
-            if active {
-                fill_round_rect(rt, brush, item_r, 4.5, pal.seg_active_bg);
-            }
-            draw_centered_text(
-                rt,
-                brush,
-                if active {
-                    &self.fmt_ui_bold
-                } else {
-                    &self.fmt_ui
-                },
-                lbl,
-                item_r,
-                if active { pal.accent } else { pal.ui_muted },
-            );
-            self.ui_hits.push(HitZone {
-                rect: item_r,
-                hit: UiHit::Theme(*tk),
-            });
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_tb_btn(
-        &mut self,
-        rt: &ID2D1HwndRenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        st: &PaintState<'_>,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        label: &str,
-        active: bool,
-        hit: UiHit,
-    ) -> f32 {
-        let r = FRect { x, y, w, h };
-        let hovered = st.hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
-        if active {
-            fill_round_rect(rt, brush, r, 6.0, st.palette.accent_soft);
-            stroke_round_rect(rt, brush, r, 6.0, 1.0, st.palette.accent);
-        } else if hovered {
-            fill_round_rect(rt, brush, r, 6.0, st.palette.btn_hover);
-        }
-        draw_centered_text(
-            rt,
-            brush,
-            if active {
-                &self.fmt_ui_bold
-            } else {
-                &self.fmt_ui
-            },
-            label,
-            r,
-            if active {
-                st.palette.accent
-            } else {
-                st.palette.ui_text
-            },
-        );
-        self.ui_hits.push(HitZone { rect: r, hit });
-        x + w + 4.0
-    }
-
     unsafe fn draw_toc(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: &PaintState<'_>,
         rect: FRect,
@@ -1442,7 +1153,7 @@ impl NativeRenderer {
 
     unsafe fn draw_gutter(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: &PaintState<'_>,
         rect: FRect,
@@ -1497,7 +1208,7 @@ impl NativeRenderer {
 
     unsafe fn draw_statusbar(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: &PaintState<'_>,
     ) {
@@ -1571,6 +1282,7 @@ impl NativeRenderer {
         doc_rev: u64,
         pal: &Palette,
         pane_w: f32,
+        window: (f32, f32),
     ) -> DocLayout {
         let outer_pad_x = if pal.is_paper_sheet { 26.0 } else { 32.0 };
         let max_measure = if pal.is_paper_sheet { 800.0 } else { 850.0 };
@@ -1582,7 +1294,7 @@ impl NativeRenderer {
         let content_x = card_x + inner_pad;
         let content_w = (card_w - inner_pad * 2.0).max(100.0);
 
-        let mut items: Vec<LayoutItem> = Vec::with_capacity(doc.blocks.len() * 3);
+        let mut items: Vec<LayoutItem> = Vec::with_capacity(doc.blocks.len().min(128) * 3);
         let mut heading_offsets: HashMap<String, f32> = HashMap::new();
         let mut line_anchors: Vec<(usize, f32)> = Vec::with_capacity(doc.blocks.len());
 
@@ -1593,6 +1305,8 @@ impl NativeRenderer {
         };
 
         for block in &doc.blocks {
+            let first_item = items.len();
+            let top = cur_y;
             line_anchors.push((block.line(), cur_y));
             self.layout_block(
                 block,
@@ -1603,8 +1317,12 @@ impl NativeRenderer {
                 &mut items,
                 &mut heading_offsets,
             );
+            if cur_y < window.0 || top > window.1 {
+                items.truncate(first_item);
+            }
         }
 
+        let mut background = Vec::new();
         let bottom_end = if pal.is_paper_sheet {
             let sheet_top = 24.0;
             let sheet_h = (cur_y + 34.0 - sheet_top).max(240.0);
@@ -1615,7 +1333,7 @@ impl NativeRenderer {
                 h: sheet_h,
             };
             // Prepend soft double shadow + warm paper sheet behind all items
-            let mut bg_items = vec![
+            background = vec![
                 LayoutItem::FillRound {
                     rect: FRect {
                         x: sheet_rect.x + 2.0,
@@ -1648,8 +1366,6 @@ impl NativeRenderer {
                     color: pal.preview_page_border,
                 },
             ];
-            bg_items.append(&mut items);
-            items = bg_items;
             sheet_top + sheet_h + 36.0
         } else {
             cur_y + 44.0
@@ -1664,6 +1380,8 @@ impl NativeRenderer {
             total_height: bottom_end,
             heading_offsets,
             line_anchors,
+            background,
+            window,
             items,
         }
     }
@@ -2217,9 +1935,44 @@ impl NativeRenderer {
 
     // ==================== Preview Pane & Vector Mermaid Painter ====================
 
+    fn move_layout_window(
+        &mut self,
+        dl: &mut DocLayout,
+        doc: &ParsedDoc,
+        pal: &Palette,
+        scroll_y: f32,
+        height: f32,
+    ) {
+        dl.window = layout_window(doc.blocks.len(), scroll_y, height);
+        dl.items.clear();
+        // Include the block starting before the window: a table, list or quote
+        // can span many screens. Never infer content height from line count.
+        let first = dl
+            .line_anchors
+            .partition_point(|&(_, y)| y < dl.window.0)
+            .saturating_sub(1);
+        for (block, &(_, top)) in doc.blocks.iter().zip(&dl.line_anchors).skip(first) {
+            if top > dl.window.1 {
+                break;
+            }
+            let mut y = top;
+            self.layout_block(
+                block,
+                pal,
+                dl.content_x,
+                dl.content_w,
+                &mut y,
+                &mut dl.items,
+                &mut dl.heading_offsets,
+            );
+        }
+        self.mermaid_cache
+            .retain(|_, scene| Arc::strong_count(scene) > 1);
+    }
+
     unsafe fn draw_preview_pane(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: &PaintState<'_>,
         pane: FRect,
@@ -2245,8 +1998,11 @@ impl NativeRenderer {
         let mut local_hits: Vec<HitZone> = Vec::new();
 
         // Temporarily move out the layout so visible bitmaps can load on the first paint.
-        if let Some(dl) = self.doc_layout.take() {
-            for item in &dl.items {
+        if let Some(mut dl) = self.doc_layout.take() {
+            if vis_top < dl.window.0 || vis_bot > dl.window.1 {
+                self.move_layout_window(&mut dl, st.doc, pal, scroll_y, pane.h);
+            }
+            for item in dl.background.iter().chain(&dl.items) {
                 let (iy1, iy2) = item.y_bounds();
                 if iy2 < vis_top || iy1 > vis_bot {
                     continue;
@@ -2474,6 +2230,28 @@ impl NativeRenderer {
             self.doc_layout = Some(dl);
         }
 
+        // Count decoded pixels, not just the number of files: one 4K image is 32 MiB.
+        // Never evict a visible bitmap (including lightbox and overscan) mid-frame.
+        let decoded_bytes: u64 = self
+            .images
+            .values()
+            .map(|img| match img {
+                CachedImage::Loaded { w, h, .. } => *w as u64 * *h as u64 * 4,
+                _ => 0,
+            })
+            .sum();
+        if decoded_bytes > 12 * 1024 * 1024 || self.images.len() > 32 {
+            self.images.retain(|k, image| {
+                !matches!(image, CachedImage::Loaded { .. })
+                    || local_hits.iter().any(|hz| {
+                        matches!(&hz.hit,
+                        UiHit::OpenLightbox(LightboxTarget::Image { key, .. }) if k == key)
+                    })
+                    || matches!(st.lightbox.map(|lb| &lb.target),
+                        Some(LightboxTarget::Image { key, .. }) if k == key)
+            });
+        }
+
         for mut hz in local_hits {
             // Clip hit zone vertically to preview pane
             let top = hz.rect.y.max(pane.y);
@@ -2532,7 +2310,7 @@ impl NativeRenderer {
 
     unsafe fn draw_mermaid_card(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         card: FRect,
@@ -2565,7 +2343,7 @@ impl NativeRenderer {
 
     unsafe fn draw_mermaid_scene_primitives(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         scene: &DiagramScene,
@@ -2811,7 +2589,7 @@ impl NativeRenderer {
 
     unsafe fn draw_lightbox(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: &PaintState<'_>,
         lb: &LightboxState,
@@ -2951,7 +2729,7 @@ impl NativeRenderer {
 
     unsafe fn draw_update_modal(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: &PaintState<'_>,
         upd: &UpdateModalState,
@@ -3162,7 +2940,7 @@ impl NativeRenderer {
 
     unsafe fn draw_toast(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
         st: &PaintState<'_>,
         msg: &str,
@@ -3192,7 +2970,12 @@ impl NativeRenderer {
         if let Some(CachedImage::Loaded { w, h, .. }) = self.images.get(key) {
             return (*w, *h);
         }
-        if let (Some(ref wic), Some(path)) = (&self.wic, resolved_path) {
+        if let Some(size) = self.remote_sizes.get(key) {
+            return *size;
+        }
+        if let Some((path, wic)) =
+            resolved_path.and_then(|p| self.imaging_factory().map(|f| (p, f)))
+        {
             if path.exists() {
                 unsafe {
                     let hpath = HSTRING::from(path.as_os_str());
@@ -3218,16 +3001,14 @@ impl NativeRenderer {
 
     fn load_image_into_cache(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1DCRenderTarget,
         key: &str,
         resolved_path: Option<&Path>,
         raw_url: &str,
     ) {
-        if self.images.len() > 32 {
-            self.images
-                .retain(|_, image| matches!(image, CachedImage::Pending));
-        }
-        if let (Some(ref wic), Some(path)) = (&self.wic, resolved_path) {
+        if let Some((path, wic)) =
+            resolved_path.and_then(|p| self.imaging_factory().map(|f| (p, f)))
+        {
             if path.exists() {
                 unsafe {
                     let hpath = HSTRING::from(path.as_os_str());
@@ -3237,7 +3018,7 @@ impl NativeRenderer {
                         GENERIC_READ,
                         WICDecodeMetadataCacheOnDemand,
                     ) {
-                        if let Some((bmp, w, h)) = decode_wic_to_d2d(wic, rt, &dec) {
+                        if let Some((bmp, w, h)) = decode_wic_to_d2d(&wic, rt, &dec) {
                             self.images
                                 .insert(key.to_string(), CachedImage::Loaded { bitmap: bmp, w, h });
                             return;
@@ -3295,17 +3076,22 @@ impl NativeRenderer {
             Ok(mut g) if !g.is_empty() => g.drain().collect(),
             _ => return,
         };
-        let (Some(ref wic), Some(ref rt)) = (&self.wic, &self.rt) else {
-            return;
-        };
         let mut decoded_any = false;
         for (key, res) in ready {
+            // Results arriving after a tab change no longer belong to the active document.
+            if !matches!(self.images.get(&key), Some(CachedImage::Pending)) {
+                continue;
+            }
             match res {
                 Ok(bytes) => unsafe {
-                    if let Some((bmp, w, h)) = decode_memory_image_to_d2d(wic, rt, &bytes) {
+                    let image = self.imaging_factory().and_then(|wic| {
+                        decode_memory_image_to_d2d(&wic, self.rt.as_ref()?, &bytes)
+                    });
+                    if let Some((bmp, w, h)) = image {
+                        decoded_any |=
+                            self.remote_sizes.insert(key.clone(), (w, h)) != Some((w, h));
                         self.images
                             .insert(key, CachedImage::Loaded { bitmap: bmp, w, h });
-                        decoded_any = true;
                     } else {
                         self.images.insert(key, CachedImage::Failed);
                     }
@@ -3355,7 +3141,7 @@ fn fetch_remote_bytes(url: &str) -> Result<Vec<u8>, ()> {
 
 unsafe fn decode_wic_to_d2d(
     wic: &IWICImagingFactory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     decoder: &windows::Win32::Graphics::Imaging::IWICBitmapDecoder,
 ) -> Option<(ID2D1Bitmap, f32, f32)> {
     let frame = decoder.GetFrame(0).ok()?;
@@ -3381,7 +3167,7 @@ unsafe fn decode_wic_to_d2d(
 
 unsafe fn decode_memory_image_to_d2d(
     wic: &IWICImagingFactory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     bytes: &[u8],
 ) -> Option<(ID2D1Bitmap, f32, f32)> {
     let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?;
@@ -3653,7 +3439,7 @@ unsafe fn hit_test_range_rects(tl: &IDWriteTextLayout, start: u32, len: u32) -> 
 }
 
 unsafe fn fill_rect(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     r: FRect,
     c: D2D1_COLOR_F,
@@ -3663,7 +3449,7 @@ unsafe fn fill_rect(
 }
 
 unsafe fn stroke_rect(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     r: FRect,
     w: f32,
@@ -3674,7 +3460,7 @@ unsafe fn stroke_rect(
 }
 
 unsafe fn fill_round_rect(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     r: FRect,
     rad: f32,
@@ -3690,7 +3476,7 @@ unsafe fn fill_round_rect(
 }
 
 unsafe fn stroke_round_rect(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     r: FRect,
     rad: f32,
@@ -3707,7 +3493,7 @@ unsafe fn stroke_round_rect(
 }
 
 unsafe fn fill_ellipse(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     cx: f32,
     cy: f32,
@@ -3725,7 +3511,7 @@ unsafe fn fill_ellipse(
 }
 
 unsafe fn stroke_ellipse(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     cx: f32,
     cy: f32,
@@ -3745,7 +3531,7 @@ unsafe fn stroke_ellipse(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_line(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     x1: f32,
     y1: f32,
@@ -3765,7 +3551,7 @@ unsafe fn draw_line(
 }
 
 unsafe fn draw_clipped_text(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     fmt: &IDWriteTextFormat,
     text: &str,
@@ -3791,7 +3577,7 @@ unsafe fn draw_clipped_text(
 }
 
 unsafe fn draw_centered_text(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     fmt: &IDWriteTextFormat,
     text: &str,
@@ -3821,7 +3607,7 @@ unsafe fn draw_centered_text(
     let _ = fmt.SetParagraphAlignment(prev_pa);
 }
 
-unsafe fn rt_current_transform(rt: &ID2D1HwndRenderTarget) -> Matrix3x2 {
+unsafe fn rt_current_transform(rt: &ID2D1DCRenderTarget) -> Matrix3x2 {
     let mut m = Matrix3x2::identity();
     rt.GetTransform(&mut m);
     m
@@ -3871,7 +3657,7 @@ unsafe fn build_edge_geometry(
 
 unsafe fn fill_and_stroke_polygon(
     factory: &ID2D1Factory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     pts: &[(f32, f32)],
     fill: D2D1_COLOR_F,
@@ -3911,7 +3697,7 @@ unsafe fn fill_and_stroke_polygon(
 
 unsafe fn draw_arrowhead(
     factory: &ID2D1Factory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     brush: &ID2D1SolidColorBrush,
     from: (f32, f32),
     tip: (f32, f32),
@@ -3990,6 +3776,37 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_document_window_preserves_exact_layout_after_jumps() {
+        let source = "## 章节\n\n正文 **加粗** 与 `行内代码`。\n\n".repeat(160);
+        let doc = crate::markdown::parse_markdown(&source, None);
+        let mut renderer = NativeRenderer::new(HWND::default(), 0).unwrap();
+        for kind in [ThemeKind::GitHub, ThemeKind::Paper] {
+            let pal = Palette::for_theme(kind);
+            let window = layout_window(doc.blocks.len(), 0., 600.);
+            let full = renderer.build_doc_layout(&doc, 1, &pal, 600., layout_window(1, 0., 600.));
+            let mut dl = renderer.build_doc_layout(&doc, 1, &pal, 600., window);
+            assert_eq!(dl.total_height, full.total_height);
+            assert_eq!(dl.line_anchors, full.line_anchors);
+            assert_eq!(dl.background.len(), full.background.len());
+            for top in [dl.total_height - 600., dl.total_height / 2., 0.] {
+                renderer.move_layout_window(&mut dl, &doc, &pal, top, 600.);
+                assert_eq!(dl.heading_offsets, full.heading_offsets);
+                assert!(dl.items.len() < full.items.len() / 2);
+                let visible = |layout: &DocLayout| {
+                    layout
+                        .items
+                        .iter()
+                        .map(LayoutItem::y_bounds)
+                        .filter(|&(a, b)| b >= top && a <= top + 600.)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(visible(&dl), visible(&full));
+            }
+        }
+        assert!(renderer.wic.get().is_none());
+    }
 
     #[test]
     fn png_rejects_invalid_sizes() {

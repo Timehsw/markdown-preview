@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod chrome;
 mod editor;
 mod images;
 mod instance;
 mod interaction;
 mod maintenance;
 
-use editor::Editor;
+use editor::{Editor, Source};
 use marklite::{
     config::AppConfig,
     markdown::{parse_markdown, ParsedDoc},
@@ -33,12 +34,13 @@ thread_local! { static APP:RefCell<Option<App>>=const {RefCell::new(None)}; }
 struct Tab {
     id: u64,
     path: Option<PathBuf>,
-    edit: Editor,
+    canonical: Option<PathBuf>,
+    edit: Source,
     dirty: bool,
     pending: bool,
     bom: bool,
     crlf: bool,
-    doc: ParsedDoc,
+    doc: Option<ParsedDoc>,
     scroll: f32,
     toc: f32,
     first: usize,
@@ -52,11 +54,83 @@ impl Tab {
             .unwrap_or_else(|| format!("未命名 {}", self.id))
     }
     fn parse(&mut self) {
-        self.doc = parse_markdown(
+        self.doc = Some(parse_markdown(
             &self.edit.text(),
             self.path.as_deref().and_then(|p| p.parent()),
-        );
+        ));
         self.pending = false;
+    }
+
+    fn text_for_disk(&self) -> std::borrow::Cow<'_, str> {
+        let mut text = self.edit.text();
+        // Unmounted snapshots already contain the original line endings.
+        if self.crlf && self.edit.editor().is_some() {
+            text = text.replace('\n', "\r\n").into();
+        }
+        if self.bom {
+            text.to_mut().insert(0, '\u{feff}');
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn preview_then_edit_preserves_text_when_preview_is_evicted() {
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                600,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let mut tab = Tab {
+            id: 1,
+            path: None,
+            canonical: None,
+            dirty: false,
+            pending: false,
+            bom: true,
+            crlf: true,
+            doc: None,
+            scroll: 0.,
+            toc: 0.,
+            first: 1,
+            edit: Source::Snapshot("# 文档\r\n正文😀".into()),
+        };
+        tab.parse();
+        assert!(tab.edit.editor().is_none());
+        let original = "\u{feff}# 文档\r\n正文😀";
+        assert_eq!(tab.text_for_disk(), original);
+        let hwnd = tab.edit.mount(parent, 96).unwrap().hwnd;
+        assert_eq!(tab.text_for_disk(), original);
+        tab.edit.editor().unwrap().replace("# 新增\n");
+        tab.doc = None;
+        tab.parse();
+        assert_eq!(tab.doc.as_ref().unwrap().toc.len(), 2);
+        assert_eq!(tab.edit.mount(parent, 96).unwrap().hwnd, hwnd);
+        assert_eq!(tab.text_for_disk(), "\u{feff}# 新增\r\n# 文档\r\n正文😀");
+        unsafe {
+            SendMessageW(hwnd, WM_UNDO, None, None);
+        }
+        assert_eq!(tab.text_for_disk(), original);
+        drop(tab);
+        unsafe {
+            DestroyWindow(parent).unwrap();
+        }
     }
 }
 
@@ -138,15 +212,33 @@ impl App {
             );
         }
     }
-    fn layout(&self) {
-        let ed = self.tab().edit.hwnd;
+    fn mount_editor(&mut self) -> Option<&Editor> {
+        let (hwnd, dpi) = (self.hwnd, self.dpi);
+        match self.current().edit.mount(hwnd, dpi) {
+            Ok(ed) => Some(ed),
+            Err(e) => {
+                error(hwnd, &e);
+                None
+            }
+        }
+    }
+    fn layout(&mut self) {
         unsafe {
             if let Some(r) = self.panes().editor_rect.filter(|_| self.light.is_none()) {
-                let px = |v: f32| (v * self.scale()).round() as i32;
+                let scale = self.scale();
+                let px = |v: f32| (v * scale).round() as i32;
+                let first = self.tab().first;
+                let Some(editor) = self.mount_editor() else {
+                    self.cfg.view_mode = ViewMode::Preview.as_name().into();
+                    self.redraw();
+                    return;
+                };
+                let ed = editor.hwnd;
                 let _ = MoveWindow(ed, px(r.x), px(r.y + 9.), px(r.w), px(r.h - 9.), true);
+                editor.scroll(first);
                 let _ = ShowWindow(ed, SW_SHOWNA);
-            } else {
-                let _ = ShowWindow(ed, SW_HIDE);
+            } else if let Some(ed) = self.tab().edit.editor() {
+                let _ = ShowWindow(ed.hwnd, SW_HIDE);
             }
         }
         self.redraw();
@@ -155,7 +247,7 @@ impl App {
         unsafe {
             let _ = SetFocus(Some(
                 if self.light.is_none() && self.mode() != ViewMode::Preview {
-                    self.tab().edit.hwnd
+                    self.tab().edit.editor().map_or(self.hwnd, |ed| ed.hwnd)
                 } else {
                     self.hwnd
                 },
@@ -169,76 +261,122 @@ impl App {
             if rc.right < 100 || rc.bottom < 100 {
                 return;
             }
+            let initial = self.width == 0;
             self.width = rc.right as u32;
             self.height = rc.bottom as u32;
-            self.renderer
-                .resize(self.width, self.height, self.dpi as f32);
+            if initial {
+                self.reveal_active_tab();
+            }
             self.layout();
         }
     }
+    fn reveal_active_tab(&mut self) {
+        let names = self.tab_entries();
+        self.tabs_x =
+            self.renderer
+                .reveal_tab(&names, self.width as f32 / self.scale(), self.tabs_x);
+    }
     fn select(&mut self, i: usize) {
-        if let Some(t) = self.tabs.get(self.active) {
-            unsafe {
-                let _ = ShowWindow(t.edit.hwnd, SW_HIDE);
+        if self.active != i {
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                // The source, not this disposable preview, owns unsaved changes.
+                t.doc = None;
+                if let Some(ed) = t.edit.editor() {
+                    unsafe {
+                        let _ = ShowWindow(ed.hwnd, SW_HIDE);
+                    }
+                }
             }
         }
         self.active = i;
         self.light = None;
         self.rev += 1;
-        if self.tab().pending {
+        if self.tab().pending || self.tab().doc.is_none() {
             self.current().parse();
         }
         self.renderer.clear_image_cache();
         self.renderer.doc_layout = None;
-        let names = self.tab_entries();
-        self.tabs_x =
-            self.renderer
-                .reveal_tab(&names, self.width as f32 / self.scale(), self.tabs_x);
         self.title();
-        self.layout();
-        self.focus();
+        if self.width != 0 {
+            self.reveal_active_tab();
+            self.layout();
+            self.focus();
+        }
     }
     fn add(&mut self, path: Option<PathBuf>, text: &str) -> Result<(), String> {
+        let canonical = path.as_ref().and_then(|p| p.canonicalize().ok());
+        let idx = self.queue(path, canonical, text.to_owned())?;
+        self.select(idx);
+        Ok(())
+    }
+    fn queue(
+        &mut self,
+        path: Option<PathBuf>,
+        canonical: Option<PathBuf>,
+        mut text: String,
+    ) -> Result<usize, String> {
         if text.contains('\0') {
             return Err("文档含有空字符，无法作为文本安全打开。".into());
         }
         let bom = text.starts_with('\u{feff}');
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let edit = Editor::new(self.hwnd, text, self.dpi)?;
-        let doc = parse_markdown(text, path.as_deref().and_then(|p| p.parent()));
+        if bom {
+            text.remove(0);
+        }
         self.next += 1;
         self.tabs.push(Tab {
             id: self.next,
             path,
-            edit,
-            doc,
+            canonical,
+            doc: None,
             bom,
             crlf: text.contains("\r\n"),
+            edit: Source::Snapshot(text),
             dirty: false,
             pending: false,
             scroll: 0.,
             toc: 0.,
             first: 1,
         });
-        self.select(self.tabs.len() - 1);
-        Ok(())
+        Ok(self.tabs.len() - 1)
     }
     fn open(&mut self, path: PathBuf) {
+        self.open_many([path]);
+    }
+    fn open_many(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        // Capture every file once, but only parse and display the final selection.
+        let mut last = None;
+        for path in paths {
+            if let Some(i) = self.queue_file(path) {
+                last = Some(i);
+            }
+        }
+        if let Some(i) = last {
+            self.select(i);
+        }
+    }
+    fn queue_file(&mut self, path: PathBuf) -> Option<usize> {
         let path = std::path::absolute(&path).unwrap_or(path);
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|t| t.path.as_ref().is_some_and(|p| same_file(p, &path)))
-        {
-            self.select(idx);
-            return;
+        let canonical = path.canonicalize().ok();
+        if let Some(idx) = self.tabs.iter().position(|t| {
+            t.path
+                .as_ref()
+                .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+                || (canonical.is_some() && canonical == t.canonical)
+        }) {
+            return Some(idx);
         }
         match fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|text| self.add(Some(path.clone()), &text))
+            .and_then(|text| self.queue(Some(path.clone()), canonical, text))
         {
-            Ok(()) => self.cfg.add_recent_file(&path.to_string_lossy()),
-            Err(e) => error(self.hwnd, &format!("无法打开 {}：{e}", path.display())),
+            Ok(idx) => {
+                self.cfg.add_recent_file(&path.to_string_lossy());
+                Some(idx)
+            }
+            Err(e) => {
+                error(self.hwnd, &format!("无法打开 {}：{e}", path.display()));
+                None
+            }
         }
     }
     fn save(&mut self, ask: bool) -> bool {
@@ -267,19 +405,13 @@ impl App {
             error(self.hwnd, "目标文件正在另一个标签中打开。");
             return false;
         }
-        let mut text = t.edit.text();
-        if t.crlf {
-            text = text.replace('\n', "\r\n");
-        }
-        if t.bom {
-            text.insert(0, '\u{feff}');
-        }
-        if let Err(e) = fs::write(&path, text) {
+        if let Err(e) = fs::write(&path, t.text_for_disk().as_bytes()) {
             error(self.hwnd, &format!("保存失败：{e}"));
             return false;
         }
         self.cfg.add_recent_file(&path.to_string_lossy());
         let t = self.current();
+        t.canonical = path.canonicalize().ok();
         t.path = Some(path);
         t.dirty = false;
         t.parse();
@@ -307,6 +439,16 @@ impl App {
         }
     }
     fn close_tab(&mut self, i: usize) {
+        if i != self.active && !self.tabs[i].dirty {
+            // Closing an untouched background tab must not instantiate its editor.
+            self.tabs.remove(i);
+            if i < self.active {
+                self.active -= 1;
+            }
+            self.reveal_active_tab();
+            self.redraw();
+            return;
+        }
         let old = self.tab().id;
         self.select(i);
         if !self.confirm() {
@@ -359,11 +501,13 @@ impl App {
             })
             .collect()
     }
-    fn paint(&mut self) {
+    fn paint(&mut self, dc: HDC) {
         let palette = Palette::for_theme(ThemeKind::from_name(&self.cfg.theme));
         let tabs = self.tab_entries();
         let t = &self.tabs[self.active];
-        let (cursor_line, cursor_col) = t.edit.cursor();
+        let editor = t.edit.editor();
+        let doc = t.doc.as_ref().expect("selected tab has a parsed preview");
+        let (cursor_line, cursor_col) = editor.map_or((1, 1), Editor::cursor);
         let path = t
             .path
             .as_ref()
@@ -381,13 +525,13 @@ impl App {
             hover_pos: self.hover,
             version: CURRENT_VERSION,
             has_update_badge: false,
-            doc: &t.doc,
+            doc,
             doc_rev: self.rev,
             toc_scroll_y: t.toc,
             preview_scroll_y: t.scroll,
-            editor_first_line: t.edit.first(),
-            editor_line_count: t.doc.line_count,
-            editor_line_height_dip: t.edit.line_height() / self.scale(),
+            editor_first_line: editor.map_or(t.first, Editor::first),
+            editor_line_count: doc.line_count,
+            editor_line_height_dip: editor.map_or(18., |ed| ed.line_height() / self.scale()),
             status_path: &path,
             cursor_line,
             cursor_col,
@@ -396,9 +540,9 @@ impl App {
             lightbox: self.light.as_ref(),
             update_modal: None,
         };
-        if let Err(e) =
-            self.renderer
-                .paint(self.hwnd, self.width, self.height, self.dpi as f32, &st)
+        if let Err(e) = self
+            .renderer
+            .paint(dc, self.width, self.height, self.dpi as f32, &st)
         {
             eprintln!("{e}");
         }
@@ -415,7 +559,11 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(result) = chrome::frame(hwnd, msg, wp, lp) {
+        return result;
+    }
     match msg {
+        WM_MEASUREITEM | WM_DRAWITEM if wp.0 == 0 && recent::handle(msg, lp) => return LRESULT(1),
         WM_DESTROY => {
             PostQuitMessage(0);
             return LRESULT(0);
@@ -447,15 +595,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         match msg {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                let _ = BeginPaint(hwnd, &mut ps);
-                app.paint();
+                let dc = BeginPaint(hwnd, &mut ps);
+                app.paint(dc);
                 let _ = EndPaint(hwnd, &ps);
             }
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => app.renderer.suspend(),
             WM_SIZE => app.resize(),
             WM_DPICHANGED => {
                 app.dpi = wp.0 as u16 as u32;
                 for t in &mut app.tabs {
-                    t.edit.dpi(app.dpi);
+                    if let Source::Editing(ed) = &mut t.edit {
+                        ed.dpi(app.dpi);
+                    }
                 }
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -480,9 +631,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_CLOSE => app.close(),
             WM_COPYDATA => {
-                for path in instance::receive(lp) {
-                    app.open(path);
-                }
+                app.open_many(instance::receive(lp));
                 if IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
@@ -491,7 +640,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return Some(LRESULT(1));
             }
             CHANGED => {
-                if let Some(i) = app.tabs.iter().position(|t| t.edit.hwnd.0 as isize == lp.0) {
+                if let Some(i) = app
+                    .tabs
+                    .iter()
+                    .position(|t| t.edit.editor().is_some_and(|ed| ed.hwnd.0 as isize == lp.0))
+                {
                     let t = &mut app.tabs[i];
                     t.dirty = true;
                     t.pending = true;
@@ -556,6 +709,15 @@ unsafe fn run(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
         None,
     )
     .map_err(|e| e.to_string())?;
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        0,
+        0,
+        0,
+        0,
+        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+    );
     let mut app = App {
         hwnd,
         cfg,
@@ -573,9 +735,7 @@ unsafe fn run(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
         light: None,
         toast: None,
     };
-    for p in paths {
-        app.open(p);
-    }
+    app.open_many(paths);
     if app.tabs.is_empty() {
         app.add(None, include_str!("../assets/welcome.md"))?;
     }
@@ -605,7 +765,7 @@ unsafe fn run(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
         ) {
             APP.with_borrow_mut(|s| {
                 let a = s.as_mut().unwrap();
-                if a.tab().edit.hwnd == msg.hwnd {
+                if a.tab().edit.editor().is_some_and(|ed| ed.hwnd == msg.hwnd) {
                     a.sync_editor();
                     a.redraw();
                 }

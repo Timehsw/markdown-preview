@@ -1,4 +1,6 @@
-//! Each tab owns one native edit control, including its selection, viewport and undo history.
+//! A tab holds its original UTF-8 snapshot until first edit. Once created, the
+//! native control owns the text, selection, viewport and undo history.
+use std::borrow::Cow;
 use windows::core::{w, PCWSTR};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -10,6 +12,36 @@ pub struct Editor {
     pub hwnd: HWND,
     font: HFONT,
     line_height: f32,
+}
+
+pub enum Source {
+    Snapshot(String),
+    Editing(Editor),
+}
+
+impl Source {
+    pub fn editor(&self) -> Option<&Editor> {
+        match self {
+            Self::Snapshot(_) => None,
+            Self::Editing(ed) => Some(ed),
+        }
+    }
+
+    pub fn mount(&mut self, parent: HWND, dpi: u32) -> Result<&Editor, String> {
+        if let Self::Snapshot(text) = self {
+            // Don't discard the only copy until the control has accepted all text.
+            let ed = Editor::new(parent, text, dpi)?;
+            *self = Self::Editing(ed);
+        }
+        Ok(self.editor().unwrap())
+    }
+
+    pub fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Snapshot(text) => Cow::Borrowed(text),
+            Self::Editing(ed) => Cow::Owned(ed.text()),
+        }
+    }
 }
 
 // EDIT counts UTF-16 code units including CRLF, not UTF-8 bytes or Unicode scalars.

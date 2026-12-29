@@ -102,8 +102,9 @@ impl AppConfig {
         if self.window_height < 480 {
             self.window_height = 820;
         }
-        self.recent_files
-            .retain(|p| std::path::Path::new(p).exists());
+        // Disconnected network shares and removable drives must not block startup.
+        // Opening a recent entry performs the real availability check.
+        self.recent_files.retain(|p| !p.trim().is_empty());
         self.recent_files.truncate(MAX_RECENT_FILES);
     }
 }
