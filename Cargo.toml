@@ -1,6 +1,6 @@
 [package]
 name = "marklite"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "纯原生 Windows 单进程 Rust Markdown 编辑器（Direct2D + DirectWrite），支持多标签、同屏编辑、目录跳转、流程图与图片预览"
 repository = "https://github.com/Timehsw/markdown-preview"
@@ -30,6 +30,8 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
+  "Win32_Graphics_Printing",
+  "Win32_Storage_Xps",
   "Win32_Graphics_Imaging",
   "Win32_Graphics_Imaging_D2D",
   "Win32_System_Com",

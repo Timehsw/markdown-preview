@@ -5,6 +5,7 @@ mod images;
 mod instance;
 mod interaction;
 mod maintenance;
+mod publish;
 
 use editor::{Editor, Source};
 use marklite::{
@@ -29,6 +30,7 @@ const IMAGE_READY: u32 = WM_APP + 1;
 const CHANGED: u32 = WM_APP + 2;
 const PARSE: usize = 1;
 const FEEDBACK: usize = 2;
+const EXPORT_POLL: usize = 3;
 thread_local! { static APP:RefCell<Option<App>>=const {RefCell::new(None)}; }
 
 struct Tab {
@@ -155,6 +157,8 @@ struct App {
     drag: Option<Drag>,
     light: Option<LightboxState>,
     toast: Option<(String, bool)>,
+    update: Option<UpdateModalState>,
+    exporting: Option<publish::Job>,
 }
 fn error(hwnd: HWND, msg: &str) {
     unsafe {
@@ -224,7 +228,11 @@ impl App {
     }
     fn layout(&mut self) {
         unsafe {
-            if let Some(r) = self.panes().editor_rect.filter(|_| self.light.is_none()) {
+            if let Some(r) = self
+                .panes()
+                .editor_rect
+                .filter(|_| self.light.is_none() && self.update.is_none())
+            {
                 let scale = self.scale();
                 let px = |v: f32| (v * scale).round() as i32;
                 let first = self.tab().first;
@@ -246,7 +254,8 @@ impl App {
     fn focus(&self) {
         unsafe {
             let _ = SetFocus(Some(
-                if self.light.is_none() && self.mode() != ViewMode::Preview {
+                if self.light.is_none() && self.update.is_none() && self.mode() != ViewMode::Preview
+                {
                     self.tab().edit.editor().map_or(self.hwnd, |ed| ed.hwnd)
                 } else {
                     self.hwnd
@@ -469,6 +478,12 @@ impl App {
         self.select(next);
     }
     fn close(&mut self) {
+        if self.exporting.is_some() {
+            self.notice("文档正在导出，请在导出完成后退出", false);
+            self.redraw();
+            return;
+        }
+        maintenance::dismiss(&mut self.update);
         for i in 0..self.tabs.len() {
             if self.tabs[i].dirty {
                 self.select(i);
@@ -500,6 +515,25 @@ impl App {
                 active: i == self.active,
             })
             .collect()
+    }
+    fn receive_update(&mut self) {
+        if let Some(state) = maintenance::take_event() {
+            let opening = self.update.is_none();
+            self.update = Some(state);
+            if opening {
+                self.light = None;
+                if self.drag.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                self.toast = None;
+                self.layout();
+                self.focus();
+            } else {
+                self.redraw();
+            }
+        }
     }
     fn paint(&mut self, dc: HDC) {
         let palette = Palette::for_theme(ThemeKind::from_name(&self.cfg.theme));
@@ -538,7 +572,7 @@ impl App {
             copied_feedback: false,
             toast: self.toast.as_ref().map(|(s, b)| (s.as_str(), *b)),
             lightbox: self.light.as_ref(),
-            update_modal: None,
+            update_modal: self.update.as_ref(),
         };
         if let Err(e) = self
             .renderer
@@ -655,6 +689,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     app.redraw();
                 }
             }
+            maintenance::UPDATE_EVENT => app.receive_update(),
+            WM_TIMER if wp.0 == EXPORT_POLL => app.poll_export(),
             WM_TIMER => {
                 let _ = KillTimer(Some(hwnd), wp.0);
                 if wp.0 == PARSE && app.tab().pending {
@@ -734,6 +770,8 @@ unsafe fn run(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
         drag: None,
         light: None,
         toast: None,
+        update: None,
+        exporting: None,
     };
     app.open_many(paths);
     if app.tabs.is_empty() {
@@ -752,6 +790,9 @@ unsafe fn run(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        // A native file picker or popup menu may have consumed the notification
+        // in its nested message loop while the main state was borrowed.
+        APP.with_borrow_mut(|s| s.as_mut().unwrap().receive_update());
         if msg.message == WM_KEYDOWN
             && APP.with_borrow_mut(|s| s.as_mut().unwrap().key(msg.wParam.0))
         {

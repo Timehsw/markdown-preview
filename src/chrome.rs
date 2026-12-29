@@ -47,7 +47,7 @@ pub unsafe fn frame(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
                     let Some(app) = state.as_ref() else {
                         return HTCLIENT;
                     };
-                    if app.light.is_some() || app.drag.is_some() {
+                    if app.light.is_some() || app.drag.is_some() || app.update.is_some() {
                         return HTCLIENT;
                     }
                     match app.renderer.hit_test(x, y) {

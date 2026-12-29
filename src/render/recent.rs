@@ -13,10 +13,31 @@ use windows::Win32::{
 };
 
 const HEADER: u32 = 1;
-const FIRST: u32 = 2;
 const WIDTH: f32 = 392.;
 const ROW: f32 = 48.;
-const LABEL_W: f32 = WIDTH - 66.;
+
+pub(super) enum MenuRow {
+    Header(&'static str),
+    Item {
+        name: String,
+        detail: String,
+        badge: Option<&'static str>,
+    },
+}
+
+impl MenuRow {
+    fn label(&self) -> String {
+        match self {
+            Self::Header(text) => text.to_string(),
+            Self::Item {
+                name,
+                badge: Some(kind),
+                ..
+            } => format!("{kind} · {name}"),
+            Self::Item { name, .. } => name.clone(),
+        }
+    }
+}
 
 // Display only. Always use the original path for file I/O, including long paths.
 fn labels(raw: &str) -> (String, String) {
@@ -69,7 +90,8 @@ struct Popup {
     brush: ID2D1SolidColorBrush,
     title: IDWriteTextFormat,
     small: IDWriteTextFormat,
-    rows: Vec<(String, String)>,
+    rows: Vec<MenuRow>,
+    width: f32,
 }
 // TrackPopupMenu runs a nested message loop. Do not reborrow the main App there.
 thread_local! {static ACTIVE:RefCell<Option<Popup>>=const{RefCell::new(None)};}
@@ -87,6 +109,34 @@ impl NativeRenderer {
             .find(|z| matches!(z.hit, UiHit::BtnOpen))
             .ok_or("无法定位打开按钮")?
             .rect;
+        let mut rows = vec![MenuRow::Header(if paths.is_empty() {
+            "暂无最近文件"
+        } else {
+            "最近打开"
+        })];
+        rows.extend(paths.iter().map(|p| {
+            let (name, detail) = labels(p);
+            MenuRow::Item {
+                name,
+                detail,
+                badge: None,
+            }
+        }));
+        let width = if paths.is_empty() { 190. } else { WIDTH };
+        let selected = self.file_popup(anchor, theme, dpi, width, rows)?;
+        Ok(selected.and_then(|i| i.checked_sub(1)))
+    }
+
+    // Both menus share one short-lived native popup. Return the actual row index,
+    // never an index into a collection that omits section headers.
+    pub(super) fn file_popup(
+        &self,
+        anchor: FRect,
+        theme: ThemeKind,
+        dpi: u32,
+        width: f32,
+        mut rows: Vec<MenuRow>,
+    ) -> Result<Option<usize>, String> {
         let scale = dpi as f32 / 96.;
         let mut point = POINT {
             x: (anchor.x * scale).round() as i32,
@@ -97,18 +147,27 @@ impl NativeRenderer {
             let _ = ClientToScreen(self.notify_hwnd, &mut point);
             let title = create_format(&self.dwrite, "Microsoft YaHei UI", 12.6, true, true)?;
             let small = create_format(&self.dwrite, "Microsoft YaHei UI", 11.2, false, true)?;
-            let rows = paths
+            let labels: Vec<_> = rows
                 .iter()
-                .map(|p| {
-                    let (name, folder) = labels(p);
+                .map(|row| (row.label(), matches!(row, MenuRow::Header(_))))
+                .collect();
+            for row in &mut rows {
+                if let MenuRow::Item {
+                    name,
+                    detail,
+                    badge,
+                } = row
+                {
+                    let available = width - if badge.is_some() { 86. } else { 66. };
                     let short = |s: &str, f: &IDWriteTextFormat| {
                         fit(s, |t| {
-                            measure_single_line_width(&self.dwrite, f, t) <= LABEL_W
+                            measure_single_line_width(&self.dwrite, f, t) <= available
                         })
                     };
-                    (short(&name, &title), short(&folder, &small))
-                })
-                .collect();
+                    *name = short(name, &title);
+                    *detail = short(detail, &small);
+                }
+            }
             let menu = CreatePopupMenu().map_err(|e| e.to_string())?;
             let palette = Palette::for_theme(theme);
             let bg = CreateSolidBrush(colorref(palette.editor_bg_hex));
@@ -121,6 +180,7 @@ impl NativeRenderer {
                 title,
                 small,
                 rows,
+                width,
             };
             ACTIVE.with(|slot| slot.replace(Some(popup)));
             let result = (|| -> windows::core::Result<Option<usize>> {
@@ -134,21 +194,13 @@ impl NativeRenderer {
                         ..Default::default()
                     },
                 )?;
-                let head = if paths.is_empty() {
-                    "暂无最近文件"
-                } else {
-                    "最近打开"
-                };
-                for (i, label) in std::iter::once(head.to_string())
-                    .chain(paths.iter().map(|p| labels(p).0))
-                    .enumerate()
-                {
+                for (i, (label, heading)) in labels.iter().enumerate() {
                     let mut text: Vec<u16> = label.encode_utf16().chain([0]).collect();
                     let item = MENUITEMINFOW {
                         cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
                         fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_STRING,
                         fType: MFT_OWNERDRAW,
-                        fState: if i == 0 { MFS_DISABLED } else { MFS_ENABLED },
+                        fState: if *heading { MFS_DISABLED } else { MFS_ENABLED },
                         wID: HEADER + i as u32,
                         dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
                         cch: text.len() as u32 - 1,
@@ -167,14 +219,14 @@ impl NativeRenderer {
                 )
                 .0 as u32;
                 Ok(id
-                    .checked_sub(FIRST)
+                    .checked_sub(HEADER)
                     .map(|n| n as usize)
-                    .filter(|&n| n < paths.len()))
+                    .filter(|&n| labels.get(n).is_some_and(|(_, heading)| !*heading)))
             })();
             let _ = DestroyMenu(menu);
             let _ = DeleteObject(bg.into());
             ACTIVE.with(|s| s.take());
-            result.map_err(|e| format!("无法显示最近文件：{e}"))
+            result.map_err(|e| format!("无法显示菜单：{e}"))
         }
     }
 }
@@ -194,10 +246,16 @@ pub unsafe fn handle(msg: u32, lp: LPARAM) -> bool {
                 if m.CtlType != ODT_MENU {
                     return false;
                 }
-                m.itemWidth =
-                    ((if p.rows.is_empty() { 190. } else { WIDTH }) * p.scale).round() as u32;
-                m.itemHeight =
-                    ((if m.itemID == HEADER { 32. } else { ROW }) * p.scale).round() as u32;
+                let Some(row) = p.row(m.itemID) else {
+                    return false;
+                };
+                m.itemWidth = (p.width * p.scale).round() as u32;
+                m.itemHeight = ((if matches!(row, MenuRow::Header(_)) {
+                    32.
+                } else {
+                    ROW
+                }) * p.scale)
+                    .round() as u32;
                 true
             }
             WM_DRAWITEM => {
@@ -214,7 +272,13 @@ pub unsafe fn handle(msg: u32, lp: LPARAM) -> bool {
     })
 }
 impl Popup {
+    fn row(&self, id: u32) -> Option<&MenuRow> {
+        self.rows.get(id.checked_sub(HEADER)? as usize)
+    }
     unsafe fn draw(&self, d: &DRAWITEMSTRUCT) -> bool {
+        let Some(row) = self.row(d.itemID) else {
+            return false;
+        };
         let (rt, b, p) = (&self.rt, &self.brush, &self.palette);
         let w = (d.rcItem.right - d.rcItem.left) as f32 / self.scale;
         let h = (d.rcItem.bottom - d.rcItem.top) as f32 / self.scale;
@@ -224,12 +288,7 @@ impl Popup {
         rt.BeginDraw();
         rt.Clear(Some(&p.seg_active_bg));
         let r = |x, y, w, h| FRect { x, y, w, h };
-        if d.itemID == HEADER {
-            let label = if self.rows.is_empty() {
-                "暂无最近文件"
-            } else {
-                "最近打开"
-            };
+        if let MenuRow::Header(label) = row {
             draw_clipped_text(
                 rt,
                 b,
@@ -238,30 +297,52 @@ impl Popup {
                 r(15., 8., w - 30., 18.),
                 p.ui_muted,
             );
-            if !self.rows.is_empty() {
+            if self.rows.len() > 1 {
                 draw_line(rt, b, 14., h - 1., w - 14., h - 1., 1., p.chrome_border);
             }
-        } else if let Some((name, folder)) = self.rows.get(d.itemID.saturating_sub(FIRST) as usize)
+        } else if let MenuRow::Item {
+            name,
+            detail,
+            badge,
+        } = row
         {
             let selected = d.itemState.0 & (ODS_SELECTED.0 | ODS_HOTLIGHT.0) != 0;
             if selected {
                 fill_round_rect(rt, b, r(5., 2., w - 10., h - 4.), 6., p.accent_soft);
             }
-            NativeRenderer::tab_icon(rt, b, 15., h / 2. - 8., p.accent);
+            let x = if let Some(kind) = badge {
+                let badge_rect = r(14., h / 2. - 11., 40., 22.);
+                fill_round_rect(
+                    rt,
+                    b,
+                    badge_rect,
+                    4.,
+                    if selected {
+                        p.seg_active_bg
+                    } else {
+                        p.seg_track_bg
+                    },
+                );
+                draw_centered_text(rt, b, &self.small, kind, badge_rect, p.accent);
+                63.
+            } else {
+                NativeRenderer::tab_icon(rt, b, 15., h / 2. - 8., p.accent);
+                41.
+            };
             draw_clipped_text(
                 rt,
                 b,
                 &self.title,
                 name,
-                r(41., 5., w - 58., 19.),
+                r(x, 5., w - x - 17., 19.),
                 if selected { p.accent } else { p.ui_text },
             );
             draw_clipped_text(
                 rt,
                 b,
                 &self.small,
-                folder,
-                r(41., 25., w - 58., 18.),
+                detail,
+                r(x, 25., w - x - 17., 18.),
                 p.ui_muted,
             );
         }

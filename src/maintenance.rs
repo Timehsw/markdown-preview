@@ -1,16 +1,37 @@
 //! Native maintenance commands. Only the UI thread may decide to close documents.
-use marklite::{installer, updater};
-use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use marklite::{installer, render::UpdateModalState as Modal, updater};
+use rfd::{MessageDialog, MessageLevel};
 use std::ffi::OsStr;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsWindow, PostMessageW, SendMessageW, WM_APP, WM_CLOSE,
+};
 
 static WINDOW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
-static CHECKING: AtomicBool = AtomicBool::new(false);
+pub const UPDATE_EVENT: u32 = WM_APP + 12;
+
+#[derive(Default)]
+struct Session {
+    // Keep at most one event waiting in the UI queue. Intermediate percentages may coalesce.
+    pending: Option<Modal>,
+    work: Option<Modal>,
+    active: bool,
+    automatic: bool,
+    started: bool,
+    installed: bool,
+}
+static SESSION: Mutex<Session> = Mutex::new(Session {
+    pending: None,
+    work: None,
+    active: false,
+    automatic: false,
+    started: false,
+    installed: false,
+});
 static RESTART: AtomicBool = AtomicBool::new(false);
 // Don't exit between the two renames in perform_self_update (progress 98..100).
 static REPLACING: Mutex<()> = Mutex::new(());
@@ -23,13 +44,57 @@ fn notice(text: &str, level: MessageLevel) {
         .show();
 }
 
-fn confirm(text: &str) -> bool {
-    MessageDialog::new()
-        .set_title("MarkLite · 软件更新")
-        .set_description(text)
-        .set_buttons(MessageButtons::YesNo)
-        .show()
-        == MessageDialogResult::Yes
+impl Session {
+    fn notify(&mut self, modal: Modal) {
+        if self.pending.replace(modal).is_none() {
+            let hwnd = HWND(WINDOW.load(Ordering::Acquire));
+            if hwnd.0.is_null()
+                || unsafe { PostMessageW(Some(hwnd), UPDATE_EVENT, WPARAM(0), LPARAM(0)) }.is_err()
+            {
+                self.pending = None;
+            }
+        }
+    }
+    fn begin(&mut self, manual: bool) -> bool {
+        if !manual && self.started {
+            return false;
+        }
+        if manual {
+            self.active = true;
+            self.automatic = false;
+            if self.installed {
+                self.notify(Modal::Finished(Ok(())));
+                return false;
+            }
+            if let Some(work) = self.work.clone() {
+                self.notify(work);
+                return false;
+            }
+            self.notify(Modal::Checking);
+        }
+        self.automatic = !manual;
+        self.started = true;
+        self.work = Some(Modal::Checking);
+        true
+    }
+    fn finish_check(&mut self, result: Result<updater::UpdateInfo, String>) {
+        self.work = None;
+        if self.active || (self.automatic && result.as_ref().is_ok_and(|i| i.has_update)) {
+            self.notify(Modal::Result(result));
+        }
+        self.automatic = false;
+    }
+}
+
+pub fn take_event() -> Option<Modal> {
+    SESSION.lock().unwrap().pending.take()
+}
+
+pub fn dismiss(state: &mut Option<Modal>) {
+    let mut session = SESSION.lock().unwrap();
+    session.active = false;
+    session.pending = None;
+    *state = None;
 }
 
 pub fn startup() -> bool {
@@ -64,79 +129,94 @@ pub fn set_window(hwnd: HWND) {
 }
 
 pub fn check(manual: bool) {
+    if manual && !SESSION.lock().unwrap().begin(true) {
+        return;
+    }
     std::thread::spawn(move || {
         if !manual {
             std::thread::sleep(Duration::from_secs(3));
-        }
-        if CHECKING.swap(true, Ordering::AcqRel) {
-            if manual {
-                notice("正在检查或下载更新，请稍候。", MessageLevel::Info);
+            if !SESSION.lock().unwrap().begin(false) {
+                return;
             }
-            return;
         }
-        run_check(manual);
-        CHECKING.store(false, Ordering::Release);
+        let result = updater::check_for_update().and_then(|info| {
+            if info.has_update && !info.download_url.as_deref().is_some_and(trusted_asset) {
+                Err(format!(
+                    "v{} 的 Windows 更新包尚未就绪，请稍后重试。",
+                    info.latest_version
+                ))
+            } else {
+                Ok(info)
+            }
+        });
+        SESSION.lock().unwrap().finish_check(result);
     });
 }
 
-fn run_check(manual: bool) {
-    let info = match updater::check_for_update() {
-        Ok(info) => info,
-        Err(e) => {
-            if manual {
-                notice(&format!("检查更新失败：{e}"), MessageLevel::Error);
+pub fn primary(state: &mut Option<Modal>) {
+    match state.as_ref() {
+        Some(Modal::Result(Ok(info))) if info.has_update => {
+            let info = info.clone();
+            if !info.download_url.as_deref().is_some_and(trusted_asset) {
+                *state = Some(Modal::Finished(Err(
+                    "未找到可信的 Windows 更新包，请稍后重试。".into(),
+                )));
+                return;
             }
-            return;
+            let mut session = SESSION.lock().unwrap();
+            if session.work.is_some() || session.installed {
+                return;
+            }
+            *state = Some(Modal::Downloading {
+                info: info.clone(),
+                percent: 0,
+            });
+            session.work = state.clone();
+            session.active = true;
+            std::thread::spawn(move || download(info));
         }
-    };
-    if !info.has_update {
-        if manual {
-            notice(
-                &format!("当前已是最新版本：v{}", info.current_version),
-                MessageLevel::Info,
-            );
+        Some(Modal::Result(Err(_)) | Modal::Finished(Err(_))) => {
+            *state = Some(Modal::Checking);
+            check(true);
         }
-        return;
+        Some(Modal::Finished(Ok(()))) => {
+            dismiss(state);
+            std::thread::spawn(request_restart);
+        }
+        Some(Modal::Result(Ok(_))) => dismiss(state),
+        _ => {}
     }
-    let Some(url) = info
+}
+
+fn download(info: updater::UpdateInfo) {
+    let url = info
         .download_url
         .as_deref()
-        .filter(|url| trusted_asset(url))
-    else {
-        if manual {
-            notice(
-                &format!(
-                    "未找到可用的 MarkLite.exe，请查看发布页：\n{}",
-                    info.release_url
-                ),
-                MessageLevel::Warning,
-            );
-        }
-        return;
-    };
-    let notes: String = info.release_notes.chars().take(500).collect();
-    if !confirm(&format!(
-        "发现新版本 v{}（当前 v{}）\n\n{}\n\n现在下载并安装吗？下载期间可继续编辑。",
-        info.latest_version,
-        info.current_version,
-        notes.trim()
-    )) {
-        return;
-    }
+        .expect("validated download URL");
     let mut replacing = None;
     let result = updater::perform_self_update(url, &info.latest_version, |progress| {
         if progress == 98 {
             replacing = Some(REPLACING.lock().unwrap());
         }
+        let mut session = SESSION.lock().unwrap();
+        if let Some(Modal::Downloading { percent, .. }) = &mut session.work {
+            *percent = progress;
+        }
+        if session.active {
+            session.notify(Modal::Downloading {
+                info: info.clone(),
+                percent: progress,
+            });
+        }
     });
     drop(replacing);
-    if let Err(e) = result {
-        notice(&format!("更新失败：{e}"), MessageLevel::Error);
-        return;
-    }
-    if !confirm("更新已安装。现在重启 MarkLite 吗？\n\n未保存的文档会照常提示保存。选择“否”将在下次启动时使用新版。") {
-        return;
-    }
+    let mut session = SESSION.lock().unwrap();
+    session.work = None;
+    session.installed = result.is_ok();
+    session.notify(Modal::Finished(result));
+}
+
+fn request_restart() {
     let hwnd = HWND(WINDOW.load(Ordering::Acquire));
     if hwnd.0.is_null() {
         return;
@@ -179,6 +259,27 @@ pub fn restart_if_requested(paths: impl IntoIterator<Item = impl AsRef<OsStr>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_check_silent_and_manual_joins_work() {
+        let mut s = Session::default();
+        assert!(s.begin(false));
+        assert!(!s.begin(false));
+        assert!(s.automatic && !s.active);
+        // Use an existing pending event as a sentinel to avoid HWND dependencies.
+        s.pending = Some(Modal::Checking);
+        s.finish_check(Err("offline".into()));
+        assert!(matches!(s.pending, Some(Modal::Checking)));
+        assert!(s.begin(true));
+        assert!(!s.begin(true));
+        assert!(!s.automatic && s.active);
+        s.finish_check(Err("offline".into()));
+        assert!(matches!(s.pending, Some(Modal::Result(Err(_)))));
+        assert!(s.work.is_none());
+        s.installed = true;
+        assert!(!s.begin(true));
+        assert!(matches!(s.pending, Some(Modal::Finished(Ok(())))));
+    }
 
     #[test]
     fn only_the_main_release_asset_can_replace_the_app() {

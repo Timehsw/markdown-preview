@@ -1,5 +1,8 @@
+pub mod export_image;
+pub mod export_menu;
 pub mod recent;
 mod strip;
+mod update;
 use crate::markdown::{AlertKind, ColAlign, InlineSpan, MdBlock, ParsedDoc};
 use crate::mermaid::{layout_mermaid, DiagramScene, EdgeStyle, FRect, NodeShape, SpecialNode};
 use crate::theme::{rgb, rgba, Palette, ThemeKind};
@@ -126,6 +129,7 @@ pub enum UiHit {
     BtnNew,
     BtnOpen,
     BtnRecent,
+    BtnExport,
     BtnSave,
     BtnSaveAs,
     BtnToc,
@@ -2723,217 +2727,6 @@ impl NativeRenderer {
             self.ui_hits.push(HitZone {
                 rect: br,
                 hit: h.clone(),
-            });
-        }
-    }
-
-    unsafe fn draw_update_modal(
-        &mut self,
-        rt: &ID2D1DCRenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        st: &PaintState<'_>,
-        upd: &UpdateModalState,
-    ) {
-        let full = FRect {
-            x: 0.0,
-            y: 0.0,
-            w: st.width_dip,
-            h: st.height_dip,
-        };
-        fill_rect(rt, brush, full, rgba(0x0F172A, 0.45));
-
-        let cw = 430.0f32.min(st.width_dip - 32.0);
-        let ch = 230.0f32;
-        let card = FRect {
-            x: (st.width_dip - cw) * 0.5,
-            y: (st.height_dip - ch) * 0.5,
-            w: cw,
-            h: ch,
-        };
-        fill_round_rect(rt, brush, card, 10.0, rgb(0xFFFFFF));
-        stroke_round_rect(rt, brush, card, 10.0, 1.0, rgb(0xD0D7DE));
-
-        let (title, body, pct_opt, primary_lbl): (&str, String, Option<u8>, Option<&str>) =
-            match upd {
-                UpdateModalState::Checking => (
-                    "检查更新",
-                    format!(
-                        "正在连接 GitHub Releases 检测最新版本（当前 v{}）...",
-                        st.version
-                    ),
-                    None,
-                    None,
-                ),
-                UpdateModalState::Result(Ok(info)) => {
-                    if info.has_update {
-                        let notes = info
-                            .release_notes
-                            .lines()
-                            .take(4)
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        (
-                            "发现新版本",
-                            format!(
-                                "发现新版本 v{}（当前 v{}）\n\n{}",
-                                info.latest_version, info.current_version, notes
-                            ),
-                            None,
-                            Some(if info.download_url.is_some() {
-                                "立即更新"
-                            } else {
-                                "打开下载页"
-                            }),
-                        )
-                    } else {
-                        (
-                            "已是最新版本",
-                            format!(
-                                "当前 MarkLite v{} 已是最新版本，无需更新。",
-                                info.current_version
-                            ),
-                            None,
-                            Some("查看 Releases"),
-                        )
-                    }
-                }
-                UpdateModalState::Result(Err(err)) => (
-                    "检查更新失败",
-                    format!("暂时无法连接 GitHub Releases：\n{err}"),
-                    None,
-                    None,
-                ),
-                UpdateModalState::Downloading { info, percent } => (
-                    "正在下载更新",
-                    format!("正在下载 MarkLite v{} ({percent}%)...", info.latest_version),
-                    Some(*percent),
-                    None,
-                ),
-                UpdateModalState::Finished(Ok(())) => (
-                    "更新完成",
-                    "新版本已完成校验与原地原子替换，点击“立即重启”即可生效。".to_string(),
-                    Some(100),
-                    Some("立即重启"),
-                ),
-                UpdateModalState::Finished(Err(err)) => (
-                    "更新失败",
-                    format!("自动更新过程中出现错误：\n{err}"),
-                    None,
-                    None,
-                ),
-            };
-
-        draw_clipped_text(
-            rt,
-            brush,
-            &self.fmt_ui_bold,
-            title,
-            FRect {
-                x: card.x + 18.0,
-                y: card.y + 14.0,
-                w: card.w - 60.0,
-                h: 22.0,
-            },
-            rgb(0x1F2328),
-        );
-        draw_line(
-            rt,
-            brush,
-            card.x,
-            card.y + 44.0,
-            card.x + card.w,
-            card.y + 44.0,
-            1.0,
-            rgb(0xEAEEF2),
-        );
-
-        let body_spans = [InlineSpan::plain(body)];
-        if let Some((tl, _, _, _)) = build_rich_text_layout(
-            &self.dwrite,
-            &body_spans,
-            "Microsoft YaHei UI",
-            "Consolas",
-            13.0,
-            card.w - 36.0,
-            false,
-            false,
-        ) {
-            brush.SetColor(&rgb(0x1F2328));
-            rt.DrawTextLayout(
-                Vector2 {
-                    X: card.x + 18.0,
-                    Y: card.y + 56.0,
-                },
-                &tl,
-                brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
-        }
-
-        if let Some(pct) = pct_opt {
-            let track = FRect {
-                x: card.x + 18.0,
-                y: card.y + card.h - 68.0,
-                w: card.w - 36.0,
-                h: 8.0,
-            };
-            fill_round_rect(rt, brush, track, 4.0, rgb(0xE5E7EB));
-            let fill_w = (track.w * (pct as f32 / 100.0)).clamp(0.0, track.w);
-            if fill_w > 1.0 {
-                fill_round_rect(
-                    rt,
-                    brush,
-                    FRect {
-                        x: track.x,
-                        y: track.y,
-                        w: fill_w,
-                        h: track.h,
-                    },
-                    4.0,
-                    rgb(0x0969DA),
-                );
-            }
-        }
-
-        // Footer buttons
-        let foot_y = card.y + card.h - 46.0;
-        draw_line(
-            rt,
-            brush,
-            card.x,
-            foot_y,
-            card.x + card.w,
-            foot_y,
-            1.0,
-            rgb(0xEAEEF2),
-        );
-
-        let close_btn = FRect {
-            x: card.x + card.w - if primary_lbl.is_some() { 166.0 } else { 82.0 },
-            y: foot_y + 9.0,
-            w: 66.0,
-            h: 28.0,
-        };
-        fill_round_rect(rt, brush, close_btn, 6.0, rgb(0xF6F8FA));
-        stroke_round_rect(rt, brush, close_btn, 6.0, 1.0, rgb(0xD0D7DE));
-        draw_centered_text(rt, brush, &self.fmt_ui, "关闭", close_btn, rgb(0x1F2328));
-        self.ui_hits.push(HitZone {
-            rect: close_btn,
-            hit: UiHit::UpdClose,
-        });
-
-        if let Some(plbl) = primary_lbl {
-            let pri_btn = FRect {
-                x: card.x + card.w - 92.0,
-                y: foot_y + 9.0,
-                w: 76.0,
-                h: 28.0,
-            };
-            fill_round_rect(rt, brush, pri_btn, 6.0, rgb(0x0969DA));
-            draw_centered_text(rt, brush, &self.fmt_ui_bold, plbl, pri_btn, rgb(0xFFFFFF));
-            self.ui_hits.push(HitZone {
-                rect: pri_btn,
-                hit: UiHit::UpdPrimary,
             });
         }
     }

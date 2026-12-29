@@ -101,7 +101,13 @@ impl App {
         self.hover = None;
     }
     fn act(&mut self, hit: UiHit) {
+        if self.update.is_some() && !matches!(hit, UiHit::UpdClose | UiHit::UpdPrimary) {
+            return;
+        }
         match hit {
+            UiHit::BtnExport => self.export_dialog(false),
+            UiHit::UpdPrimary => maintenance::primary(&mut self.update),
+            UiHit::UpdClose => maintenance::dismiss(&mut self.update),
             UiHit::TabAdd | UiHit::BtnNew => {
                 if let Err(e) = self.add(None, "") {
                     error(self.hwnd, &e);
@@ -216,6 +222,12 @@ impl App {
         self.focus();
     }
     pub(super) unsafe fn key(&mut self, key: usize) -> bool {
+        if self.update.is_some() {
+            if key == 27 {
+                self.act(UiHit::UpdClose);
+            }
+            return true;
+        }
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         if self.light.is_some() {
@@ -233,6 +245,7 @@ impl App {
             match key {
                 78 => self.act(UiHit::BtnNew),
                 79 => self.act(UiHit::BtnOpen),
+                80 => self.export_dialog(true),
                 83 => self.act(if shift {
                     UiHit::BtnSaveAs
                 } else {
@@ -298,6 +311,26 @@ impl App {
         }
     }
     pub(super) unsafe fn input(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if self.update.is_some() {
+            match msg {
+                WM_MOUSEWHEEL => return Some(LRESULT(0)),
+                WM_LBUTTONDOWN => {
+                    let pt = position(lp);
+                    if let Some(hit) = self
+                        .renderer
+                        .hit_test(pt.x as f32 / self.scale(), pt.y as f32 / self.scale())
+                    {
+                        self.act(hit);
+                    }
+                    return Some(LRESULT(0));
+                }
+                WM_DROPFILES => {
+                    DragFinish(HDROP(wp.0 as _));
+                    return Some(LRESULT(0));
+                }
+                _ => {}
+            }
+        }
         let mut pt = position(lp);
         if msg == WM_MOUSEWHEEL {
             let _ = ScreenToClient(self.hwnd, &mut pt);
