@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MarkLite</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="theme-github view-split toc-open">
+  <header class="toolbar">
+    <div class="tb-group tb-left">
+      <div class="brand" title="MarkLite 原生 Markdown 编辑器">
+        <span class="brand-mark">M</span>
+        <span class="brand-name">MarkLite</span>
+      </div>
+      <div class="divider"></div>
+      <button id="btn-new" class="tb-btn" title="新建文档 (Ctrl+N)">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M3.75 1.5a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75Zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06ZM2 1.75C2 .784 2.784 0 3.75 0h5.086c.464 0 .909.184 1.237.513l3.414 3.414c.329.328.513.773.513 1.237v9.086A1.75 1.75 0 0 1 12.25 16h-8.5A1.75 1.75 0 0 1 2 14.25V1.75Z"/></svg>
+        <span>新建</span>
+      </button>
+      <div class="open-split">
+        <button id="btn-open" class="tb-btn tb-split-main" title="打开文档 (Ctrl+O)">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z"/></svg>
+          <span>打开</span>
+        </button>
+        <button id="btn-recent" class="tb-btn tb-split-arrow" title="最近打开">▾</button>
+        <div id="recent-menu" class="dropdown-menu hidden"></div>
+      </div>
+      <button id="btn-save" class="tb-btn" title="保存 (Ctrl+S)">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M2 1.75C2 .784 2.784 0 3.75 0h7.586c.464 0 .909.184 1.237.513l1.914 1.914c.329.328.513.773.513 1.237v10.586A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25V1.75Zm1.5.25v12.5h1V10a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v4.5h1.5V3.664L11.336 2H10v2.5a1 1 0 0 1-1 1H5.5a1 1 0 0 1-1-1V2H3.5Zm2.5 0v2h2.5V2H6Zm0 12.5h4V10.5H6v4Z"/></svg>
+        <span>保存</span>
+      </button>
+      <button id="btn-save-as" class="tb-btn" title="另存为 (Ctrl+Shift+S)">
+        <span>另存为</span>
+      </button>
+      <div class="doc-badge">
+        <span id="dirty-dot" class="dirty-dot hidden" title="有未保存更改">●</span>
+        <span id="doc-name" class="doc-name">欢迎使用 MarkLite.md</span>
+      </div>
+    </div>
+
+    <div class="tb-group tb-center">
+      <button id="btn-toc" class="tb-btn active" title="显示 / 隐藏目录">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor"><path d="M2 4a1 1 0 1 0 0-2 1 1 0 0 0 0 2Zm3.75-1.5a.75.75 0 0 0 0 1.5h8.5a.75.75 0 0 0 0-1.5h-8.5Zm0 5a.75.75 0 0 0 0 1.5h8.5a.75.75 0 0 0 0-1.5h-8.5Zm0 5a.75.75 0 0 0 0 1.5h8.5a.75.75 0 0 0 0-1.5h-8.5ZM3 8a1 1 0 1 1-2 0 1 1 0 0 1 2 0Zm-1 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"/></svg>
+        <span>目录</span>
+      </button>
+      <div class="seg" role="group" aria-label="视图模式">
+        <button class="seg-btn active" data-view="split">同屏</button>
+        <button class="seg-btn" data-view="preview">预览</button>
+        <button class="seg-btn" data-view="edit">编辑</button>
+      </div>
+      <div class="seg" role="group" aria-label="渲染风格">
+        <button class="seg-btn active" data-theme="github">GitHub</button>
+        <button class="seg-btn" data-theme="paper">纸质</button>
+      </div>
+    </div>
+
+    <div class="tb-group tb-right">
+      <button id="btn-update" class="tb-btn tb-update" title="检查更新">
+        <span id="update-dot" class="update-dot hidden"></span>
+        <span id="update-label">检查更新 v0.1.0</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace" id="workspace">
+    <aside class="toc-pane" id="toc-pane">
+      <div class="toc-header">
+        <span>目录</span>
+        <span id="toc-count" class="toc-count">0</span>
+      </div>
+      <nav id="toc-list" class="toc-list"></nav>
+    </aside>
+
+    <section class="editor-pane" id="editor-pane">
+      <div class="editor-gutter" id="editor-gutter" aria-hidden="true"></div>
+      <textarea
+        id="editor"
+        class="editor-input"
+        spellcheck="false"
+        placeholder="在此输入 Markdown 内容，支持拖拽打开 .md 文件或粘贴图片..."
+      ></textarea>
+    </section>
+
+    <div class="splitter" id="splitter" title="拖动调整编辑与预览宽度"></div>
+
+    <section class="preview-pane" id="preview-pane">
+      <div class="preview-scroll" id="preview-scroll">
+        <article id="preview-content" class="markdown-body"></article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="statusbar">
+    <div class="st-left">
+      <span id="st-path">内置示例文档</span>
+    </div>
+    <div class="st-right">
+      <span id="st-cursor">第 1 行, 第 1 列</span>
+      <span class="st-sep">|</span>
+      <span id="st-stats">0 行 · 0 字</span>
+      <span class="st-sep">|</span>
+      <span id="st-theme">GitHub 风格</span>
+    </div>
+  </footer>
+
+  <!-- Lightbox for images and Mermaid diagrams -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+    <div class="lightbox-toolbar">
+      <span id="lightbox-scale">100%</span>
+      <button id="lb-zoom-out" title="缩小">−</button>
+      <button id="lb-zoom-reset" title="重置">1:1</button>
+      <button id="lb-zoom-in" title="放大">+</button>
+      <button id="lb-close" title="关闭 (Esc)">✕</button>
+    </div>
+    <div id="lightbox-stage" class="lightbox-stage">
+      <div id="lightbox-content" class="lightbox-content"></div>
+    </div>
+  </div>
+
+  <!-- Update modal -->
+  <div id="update-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="upd-title">检查更新</h3>
+        <button id="upd-close" class="modal-close" title="关闭">✕</button>
+      </div>
+      <div id="upd-body" class="modal-body">
+        <p>正在连接 GitHub Releases 检测最新版本...</p>
+      </div>
+      <div id="upd-progress-wrap" class="upd-progress-wrap hidden">
+        <div class="upd-progress-track">
+          <div id="upd-progress-bar" class="upd-progress-bar"></div>
+        </div>
+        <span id="upd-progress-text">0%</span>
+      </div>
+      <div class="modal-footer" id="upd-footer">
+        <button id="upd-btn-secondary" class="btn-secondary">关闭</button>
+        <button id="upd-btn-primary" class="btn-primary hidden">立即更新</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

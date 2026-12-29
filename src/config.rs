@@ -1,0 +1,97 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+const MAX_RECENT_FILES: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub theme: String,
+    pub view_mode: String,
+    pub toc_visible: bool,
+    pub recent_files: Vec<String>,
+    pub window_width: u32,
+    pub window_height: u32,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: "github".to_string(),
+            view_mode: "split".to_string(),
+            toc_visible: true,
+            recent_files: Vec::new(),
+            window_width: 1280,
+            window_height: 820,
+        }
+    }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("MarkLite")
+}
+
+pub fn webview_data_dir() -> PathBuf {
+    app_data_dir().join("webview2")
+}
+
+pub fn config_path() -> PathBuf {
+    app_data_dir().join("config.json")
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        let path = config_path();
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
+                cfg.sanitize();
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn add_recent_file(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_files
+            .retain(|p| !p.eq_ignore_ascii_case(trimmed));
+        self.recent_files.insert(0, trimmed.to_string());
+        self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+
+    pub fn sanitize(&mut self) {
+        if self.theme != "github" && self.theme != "paper" {
+            self.theme = "github".to_string();
+        }
+        if !matches!(self.view_mode.as_str(), "split" | "preview" | "edit") {
+            self.view_mode = "split".to_string();
+        }
+        if self.window_width < 640 {
+            self.window_width = 1280;
+        }
+        if self.window_height < 480 {
+            self.window_height = 820;
+        }
+        self.recent_files
+            .retain(|p| std::path::Path::new(p).exists());
+        self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+}
