@@ -12,14 +12,13 @@ try {
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
     Write-Output "=== [1/4] 编译主程序 MarkLite.exe (Release) ==="
-    cargo build --release --bin MarkLite
+    cargo build --locked --release --bin MarkLite
     if ($LASTEXITCODE -ne 0) { throw "MarkLite 编译失败" }
 
     $mainExe = Join-Path $root "target\release\MarkLite.exe"
     $gzPath = Join-Path $root "target\MarkLite.exe.gz"
 
     Write-Output "=== [2/4] GZip 压缩主程序供安装器内嵌 ==="
-    if (Test-Path $gzPath) { Remove-Item $gzPath -Force }
     $inStream = [System.IO.File]::OpenRead($mainExe)
     $outStream = [System.IO.File]::Create($gzPath)
     $gzip = New-Object System.IO.Compression.GZipStream($outStream, [System.IO.Compression.CompressionLevel]::Optimal)
@@ -29,7 +28,7 @@ try {
     $inStream.Dispose()
 
     Write-Output "=== [3/4] 编译安装器 MarkLite-Setup.exe (Release) ==="
-    cargo build --release --bin MarkLite-Setup --features installer
+    cargo build --locked --release --bin MarkLite-Setup --features installer
     if ($LASTEXITCODE -ne 0) { throw "MarkLite-Setup 编译失败" }
 
     $setupExe = Join-Path $root "target\release\MarkLite-Setup.exe"

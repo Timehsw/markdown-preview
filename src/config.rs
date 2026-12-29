@@ -10,6 +10,7 @@ pub struct AppConfig {
     pub theme: String,
     pub view_mode: String,
     pub toc_visible: bool,
+    pub split_ratio: f32,
     pub recent_files: Vec<String>,
     pub window_width: u32,
     pub window_height: u32,
@@ -21,6 +22,7 @@ impl Default for AppConfig {
             theme: "github".to_string(),
             view_mode: "split".to_string(),
             toc_visible: true,
+            split_ratio: 0.48,
             recent_files: Vec::new(),
             window_width: 1280,
             window_height: 820,
@@ -36,8 +38,14 @@ pub fn app_data_dir() -> PathBuf {
     base.join("MarkLite")
 }
 
-pub fn webview_data_dir() -> PathBuf {
-    app_data_dir().join("webview2")
+pub fn cleanup_legacy_webview_cache() {
+    let dir = app_data_dir();
+    for name in ["webview2", "webview2_v2"] {
+        let p = dir.join(name);
+        if p.exists() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
 }
 
 pub fn config_path() -> PathBuf {
@@ -84,7 +92,11 @@ impl AppConfig {
         if !matches!(self.view_mode.as_str(), "split" | "preview" | "edit") {
             self.view_mode = "split".to_string();
         }
-        if self.window_width < 640 {
+        if !self.split_ratio.is_finite() {
+            self.split_ratio = 0.48;
+        }
+        self.split_ratio = self.split_ratio.clamp(0.2, 0.8);
+        if self.window_width < 680 {
             self.window_width = 1280;
         }
         if self.window_height < 480 {

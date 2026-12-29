@@ -57,7 +57,14 @@ fn create_shortcut(lnk_path: &Path, target_exe: &Path, work_dir: &Path) -> Resul
         esc(target_exe),
     );
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        &script,
+    ]);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let status = cmd
@@ -140,6 +147,7 @@ fn register_uninstall_entry(exe: &Path, dir: &Path, size_bytes: usize) -> Result
 }
 
 pub fn install_app(exe_bytes: &[u8], launch_after: bool) -> Result<PathBuf, String> {
+    crate::config::cleanup_legacy_webview_cache();
     let dir = install_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("创建安装目录失败：{e}"))?;
     let exe_path = dir.join("MarkLite.exe");
@@ -197,24 +205,12 @@ pub fn uninstall_app(silent: bool) -> Result<(), String> {
     let _ = hkcu.delete_subkey_all(UNINSTALL_KEY_PATH);
     let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{PROGID}"));
     for ext in [".md", ".markdown"] {
-        if let Ok(key) =
-            hkcu.open_subkey_with_flags(format!(r"Software\Classes\{ext}\OpenWithProgids"), KEY_SET_VALUE)
-        {
+        if let Ok(key) = hkcu.open_subkey_with_flags(
+            format!(r"Software\Classes\{ext}\OpenWithProgids"),
+            KEY_SET_VALUE,
+        ) {
             let _ = key.delete_value(PROGID);
         }
-    }
-
-    let dir = install_dir();
-    if dir.exists() {
-        let dir_str = dir.to_string_lossy().to_string();
-        let cmd_str = format!(
-            "ping 127.0.0.1 -n 2 > NUL & rmdir /s /q \"{dir_str}\""
-        );
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", &cmd_str]);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.spawn();
     }
 
     if !silent {
@@ -223,6 +219,17 @@ pub fn uninstall_app(silent: bool) -> Result<(), String> {
             .set_description("MarkLite 已从您的电脑中卸载。")
             .set_buttons(rfd::MessageButtons::Ok)
             .show();
+    }
+
+    // Leave user-created files intact. Only remove the directory when empty.
+    let dir = install_dir();
+    if dir.is_dir() {
+        Command::new("cmd.exe")
+            .env("MARKLITE_DIR", dir)
+            .args(["/D", "/V:OFF", "/C"])
+            .raw_arg(r#"ping 127.0.0.1 -n 2 > NUL & del /q "%MARKLITE_DIR%\MarkLite.exe" "%MARKLITE_DIR%\MarkLite.exe.old" & rmdir "%MARKLITE_DIR%""#)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn().map_err(|e| format!("无法清理程序文件：{e}"))?;
     }
 
     Ok(())

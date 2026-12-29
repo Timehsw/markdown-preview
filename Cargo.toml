@@ -1,8 +1,8 @@
 [package]
 name = "marklite"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "小巧极速的原生 Windows Markdown 编辑器，支持同屏编辑、目录跳转、Mermaid 流程图、图片预览与自动更新"
+description = "纯原生 Windows 单进程 Rust Markdown 编辑器（Direct2D + DirectWrite），支持多标签、同屏编辑、目录跳转、流程图与图片预览"
 repository = "https://github.com/Timehsw/markdown-preview"
 license = "MIT"
 default-run = "MarkLite"
@@ -21,15 +21,37 @@ default = []
 installer = []
 
 [dependencies]
-tao = "0.38"
-wry = "0.58"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
+  "Win32_Graphics_Imaging_D2D",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+  "Win32_UI_Controls",
+  "Win32_UI_Controls_RichEdit",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+windows-numerics = "0.3"
 pulldown-cmark = "0.13"
 rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "3.6", default-features = false, features = ["native-tls", "json", "gzip", "win-system-proxy"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
-percent-encoding = "2.3"
 winreg = "0.55"
 
 [profile.release]

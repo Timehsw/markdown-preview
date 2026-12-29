@@ -1,1039 +1,649 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod editor;
+mod images;
+mod instance;
+mod interaction;
+mod maintenance;
 
-use flate2::read::GzDecoder;
-use marklite::config::{webview_data_dir, AppConfig};
-use marklite::installer;
-use marklite::markdown::render_markdown;
-use marklite::updater::{self, CURRENT_VERSION};
-use percent_encoding::percent_decode_str;
-use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tao::dpi::LogicalSize;
-use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{Icon, WindowBuilder};
-use wry::http::{header, Request, Response, StatusCode};
-use wry::{DragDropEvent, WebContext, WebViewBuilder};
+use editor::Editor;
+use marklite::{
+    config::AppConfig,
+    markdown::{parse_markdown, ParsedDoc},
+    render::*,
+    theme::{colorref, Palette, ThemeKind},
+    updater::CURRENT_VERSION,
+};
+use std::{cell::RefCell, fs, path::PathBuf};
+use windows::{
+    core::{w, HSTRING, PCWSTR},
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{Com::*, LibraryLoader::GetModuleHandleW},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
 
-const INDEX_HTML: &str = include_str!("ui/index.html");
-const STYLES_CSS: &str = include_str!("ui/styles.css");
-const APP_JS: &str = include_str!("ui/app.js");
-const WELCOME_MD: &str = include_str!("../assets/welcome.md");
-const MERMAID_JS_GZ: &[u8] = include_bytes!("../assets/mermaid.min.js.gz");
-const ICON_32_RGBA: &[u8] = include_bytes!("../assets/icon_32.rgba");
+const IMAGE_READY: u32 = WM_APP + 1;
+const CHANGED: u32 = WM_APP + 2;
+const PARSE: usize = 1;
+const FEEDBACK: usize = 2;
+thread_local! { static APP:RefCell<Option<App>>=const {RefCell::new(None)}; }
 
-static MERMAID_CACHE: OnceLock<Vec<u8>> = OnceLock::new();
-
-fn mermaid_js_bytes() -> &'static [u8] {
-    MERMAID_CACHE
-        .get_or_init(|| {
-            let mut decoder = GzDecoder::new(MERMAID_JS_GZ);
-            let mut out = Vec::with_capacity(3_400_000);
-            decoder.read_to_end(&mut out).unwrap_or_default();
-            out
-        })
-        .as_slice()
-}
-
-#[derive(Debug, Clone)]
-enum UserEvent {
-    Ipc(String),
-    OpenPath(PathBuf),
-    InsertMarkdown(String),
-    UpdateCheckFinished {
-        manual: bool,
-        result: Result<updater::UpdateInfo, String>,
-    },
-    UpdateProgress(u8),
-    UpdateInstallFinished(Result<(), String>),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-enum IpcCommand {
-    Ready,
-    Render {
-        id: u64,
-        markdown: String,
-    },
-    NewFile {
-        dirty: bool,
-    },
-    OpenFile {
-        dirty: bool,
-    },
-    OpenRecent {
-        path: String,
-        dirty: bool,
-    },
-    SaveFile {
-        content: String,
-    },
-    SaveAs {
-        content: String,
-    },
-    SavePastedImage {
-        ext: String,
-        base64: String,
-    },
-    SetConfig {
-        theme: Option<String>,
-        view_mode: Option<String>,
-        toc_visible: Option<bool>,
-    },
-    SetDirty {
-        dirty: bool,
-    },
-    CheckUpdate {
-        manual: bool,
-    },
-    InstallUpdate {
-        download_url: String,
-        latest_version: String,
-    },
-    OpenExternal {
-        url: String,
-    },
-    SmokeRendered {
-        toc_count: usize,
-        html_len: usize,
-    },
-    RestartApp,
-}
-
-#[derive(Debug, Serialize)]
-struct InitPayload {
-    version: &'static str,
-    theme: String,
-    view_mode: String,
-    toc_visible: bool,
-    recent_files: Vec<String>,
-    file_path: Option<String>,
-    file_name: String,
-    content: String,
-    smoke_test: bool,
-}
-
-struct AppState {
-    config: AppConfig,
-    current_path: Option<PathBuf>,
+struct Tab {
+    id: u64,
+    path: Option<PathBuf>,
+    edit: Editor,
     dirty: bool,
-    base_dir: Arc<Mutex<Option<PathBuf>>>,
+    pending: bool,
+    bom: bool,
+    crlf: bool,
+    doc: ParsedDoc,
+    scroll: f32,
+    toc: f32,
+    first: usize,
 }
-
-impl AppState {
-    fn set_current_path(&mut self, path: Option<PathBuf>) {
-        self.current_path = path.clone();
-        let dir = path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
-        if let Ok(mut guard) = self.base_dir.lock() {
-            *guard = dir;
-        }
-        if let Some(p) = path {
-            self.config.add_recent_file(&p.to_string_lossy());
-            self.config.save();
-        }
-    }
-
-    fn display_name(&self) -> String {
-        self.current_path
+impl Tab {
+    fn name(&self) -> String {
+        self.path
             .as_ref()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "欢迎使用 MarkLite.md".to_string())
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("未命名 {}", self.id))
     }
-
-    fn window_title(&self) -> String {
-        let mark = if self.dirty { "● " } else { "" };
-        format!("{mark}{} - MarkLite", self.display_name())
+    fn parse(&mut self) {
+        self.doc = parse_markdown(
+            &self.edit.text(),
+            self.path.as_deref().and_then(|p| p.parent()),
+        );
+        self.pending = false;
     }
 }
 
-fn parse_query_params(query: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
+enum Drag {
+    Split,
+    Scroll,
+    Pan(f32, f32),
+}
+struct App {
+    hwnd: HWND,
+    cfg: AppConfig,
+    renderer: NativeRenderer,
+    tabs: Vec<Tab>,
+    active: usize,
+    next: u64,
+    rev: u64,
+    dpi: u32,
+    width: u32,
+    height: u32,
+    tabs_x: f32,
+    hover: Option<(f32, f32)>,
+    drag: Option<Drag>,
+    light: Option<LightboxState>,
+    toast: Option<(String, bool)>,
+}
+fn error(hwnd: HWND, msg: &str) {
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(msg),
+            w!("MarkLite"),
+            MB_ICONERROR,
+        );
+    }
+}
+impl App {
+    fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+    fn current(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+    fn scale(&self) -> f32 {
+        self.dpi as f32 / 96.
+    }
+    fn mode(&self) -> ViewMode {
+        ViewMode::from_name(&self.cfg.view_mode)
+    }
+    fn panes(&self) -> PaneGeometry {
+        compute_pane_geometry(
+            self.width as f32 / self.scale(),
+            self.height as f32 / self.scale(),
+            self.mode(),
+            self.cfg.toc_visible,
+            self.cfg.split_ratio,
+        )
+    }
+    fn redraw(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
-        let mut iter = pair.splitn(2, '=');
-        let k = iter.next().unwrap_or("");
-        let v = iter.next().unwrap_or("");
-        let dk = percent_decode_str(&k.replace('+', " "))
-            .decode_utf8_lossy()
-            .to_string();
-        let dv = percent_decode_str(&v.replace('+', " "))
-            .decode_utf8_lossy()
-            .to_string();
-        map.insert(dk, dv);
     }
-    map
-}
-
-fn mime_for_path(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        Some("bmp") => "image/bmp",
-        Some("ico") => "image/x-icon",
-        Some("avif") => "image/avif",
-        Some("tif") | Some("tiff") => "image/tiff",
-        _ => "application/octet-stream",
-    }
-}
-
-fn resolve_local_file_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
-    let candidate = Path::new(raw);
-    if candidate.is_absolute() {
-        return candidate.to_path_buf();
-    }
-    // Handle Windows drive letter paths written with leading slash like /D:/a.png
-    if raw.len() >= 3
-        && raw.starts_with('/')
-        && raw.as_bytes()[1].is_ascii_alphabetic()
-        && raw.as_bytes()[2] == b':'
-    {
-        return PathBuf::from(&raw[1..]);
-    }
-    let normalized = raw.replace('\\', "/");
-    if let Some(dir) = base_dir {
-        let joined = dir.join(&normalized);
-        if joined.exists() {
-            return joined;
+    fn notice(&mut self, msg: impl Into<String>, bad: bool) {
+        self.toast = Some((msg.into(), bad));
+        unsafe {
+            SetTimer(Some(self.hwnd), FEEDBACK, 2200, None);
         }
-        return dir.join(raw);
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        return cwd.join(&normalized);
+    fn title(&self) {
+        let t = self.tab();
+        unsafe {
+            let _ = SetWindowTextW(
+                self.hwnd,
+                &HSTRING::from(format!(
+                    "{}{} — MarkLite",
+                    if t.dirty { "*" } else { "" },
+                    t.name()
+                )),
+            );
+        }
     }
-    PathBuf::from(raw)
-}
-
-fn handle_custom_protocol(
-    req: Request<Vec<u8>>,
-    base_dir_lock: &Arc<Mutex<Option<PathBuf>>>,
-) -> Response<Cow<'static, [u8]>> {
-    let uri = req.uri();
-    let path = uri.path();
-
-    match path {
-        "/" | "/index.html" => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Cow::Borrowed(INDEX_HTML.as_bytes()))
-            .unwrap(),
-        "/styles.css" => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/css; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Cow::Borrowed(STYLES_CSS.as_bytes()))
-            .unwrap(),
-        "/app.js" => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/javascript; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Cow::Borrowed(APP_JS.as_bytes()))
-            .unwrap(),
-        "/mermaid.min.js" => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/javascript; charset=utf-8")
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .body(Cow::Borrowed(mermaid_js_bytes()))
-            .unwrap(),
-        "/local-file" => {
-            let query = uri.query().unwrap_or("");
-            let params = parse_query_params(query);
-            let raw_path = match params.get("path") {
-                Some(p) if !p.trim().is_empty() => p.trim(),
-                _ => {
-                    return Response::builder()
-                        .status(StatusCode::BAD_REQUEST)
-                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                        .body(Cow::Borrowed(b"missing path" as &[u8]))
-                        .unwrap();
-                }
-            };
-            let base = base_dir_lock.lock().ok().and_then(|g| g.clone());
-            let resolved = resolve_local_file_path(raw_path, base.as_deref());
-            match fs::read(&resolved) {
-                Ok(bytes) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, mime_for_path(&resolved))
-                    .header(header::CACHE_CONTROL, "no-cache")
-                    .body(Cow::Owned(bytes))
-                    .unwrap(),
-                Err(_) => Response::builder()
-                    .status(StatusCode::NOT_FOUND)
-                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(Cow::Owned(
-                        format!("file not found: {}", resolved.display()).into_bytes(),
-                    ))
-                    .unwrap(),
+    fn layout(&self) {
+        let ed = self.tab().edit.hwnd;
+        unsafe {
+            if let Some(r) = self.panes().editor_rect.filter(|_| self.light.is_none()) {
+                let px = |v: f32| (v * self.scale()).round() as i32;
+                let _ = MoveWindow(ed, px(r.x), px(r.y + 9.), px(r.w), px(r.h - 9.), true);
+                let _ = ShowWindow(ed, SW_SHOWNA);
+            } else {
+                let _ = ShowWindow(ed, SW_HIDE);
             }
         }
-        _ => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Cow::Borrowed(b"not found" as &[u8]))
-            .unwrap(),
+        self.redraw();
     }
-}
-
-fn eval_emit(webview: &wry::WebView, event: &str, payload: &impl Serialize) {
-    if let Ok(json) = serde_json::to_string(payload) {
-        let js = format!("window.__marklite && window.__marklite.emit({event:?}, {json});");
-        let _ = webview.evaluate_script(&js);
-    }
-}
-
-fn confirm_discard_if_dirty(dirty: bool) -> bool {
-    if !dirty {
-        return true;
-    }
-    let res = rfd::MessageDialog::new()
-        .set_title("未保存的修改")
-        .set_description("当前文档有尚未保存的更改，确定要放弃这些更改并继续吗？")
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show();
-    res == rfd::MessageDialogResult::Yes
-}
-
-fn is_markdown_file(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("md" | "markdown" | "mdown" | "mkd" | "txt")
-    )
-}
-
-fn is_image_file(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif")
-    )
-}
-
-fn relative_or_absolute(target: &Path, base_dir: Option<&Path>) -> String {
-    if let Some(base) = base_dir {
-        if let Ok(rel) = target.strip_prefix(base) {
-            return rel.to_string_lossy().replace('\\', "/");
+    fn focus(&self) {
+        unsafe {
+            let _ = SetFocus(Some(
+                if self.light.is_none() && self.mode() != ViewMode::Preview {
+                    self.tab().edit.hwnd
+                } else {
+                    self.hwnd
+                },
+            ));
         }
     }
-    target.to_string_lossy().replace('\\', "/")
-}
-
-fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut val = 0u32;
-    let mut bits = -8i32;
-    for b in input.bytes() {
-        let d = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return Err("无效的 Base64 字符".to_string()),
-        };
-        val = (val << 6) | d;
-        bits += 6;
-        if bits >= 0 {
-            out.push(((val >> bits) & 0xFF) as u8);
-            bits -= 8;
+    fn resize(&mut self) {
+        unsafe {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut rc);
+            if rc.right < 100 || rc.bottom < 100 {
+                return;
+            }
+            self.width = rc.right as u32;
+            self.height = rc.bottom as u32;
+            self.renderer
+                .resize(self.width, self.height, self.dpi as f32);
+            self.layout();
         }
     }
-    Ok(out)
-}
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-fn is_internal_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("app://")
-        || lower == "http://app.localhost"
-        || lower.starts_with("http://app.localhost/")
-        || lower == "https://app.localhost"
-        || lower.starts_with("https://app.localhost/")
-        || lower == "about:blank"
-        || lower.starts_with("data:")
-        || lower.starts_with("blob:")
-}
-
-fn is_allowed_internal_navigation(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    if lower == "about:blank" || lower.starts_with("data:") || lower.starts_with("blob:") {
-        return true;
-    }
-    let path_part = if let Some(rest) = lower.strip_prefix("app://localhost") {
-        rest
-    } else if let Some(rest) = lower.strip_prefix("http://app.localhost") {
-        rest
-    } else if let Some(rest) = lower.strip_prefix("https://app.localhost") {
-        rest
-    } else {
-        return false;
-    };
-    let clean_path = path_part
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .split('?')
-        .next()
-        .unwrap_or("");
-    clean_path.is_empty() || clean_path == "/" || clean_path == "/index.html"
-}
-
-fn open_external_url(url: &str) {
-    if is_internal_url(url) {
-        return;
-    }
-    let lower = url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        let mut cmd = Command::new("rundll32.exe");
-        cmd.args(["url.dll,FileProtocolHandler", url.trim()]);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd.spawn();
-    }
-}
-
-fn parse_cli_paths(args: &[String]) -> (Option<PathBuf>, Option<PathBuf>) {
-    let mut smoke_out: Option<PathBuf> = None;
-    let mut initial_file: Option<PathBuf> = None;
-    let mut idx = 1usize;
-    while idx < args.len() {
-        let a = &args[idx];
-        if a == "--smoke-test" {
-            if let Some(p) = args.get(idx + 1) {
-                smoke_out = Some(PathBuf::from(p));
-                idx += 2;
-                continue;
-            }
-            idx += 1;
-            continue;
-        }
-        if a == "--version-file" {
-            idx += 2;
-            continue;
-        }
-        if !a.starts_with('-') && initial_file.is_none() {
-            let pb = PathBuf::from(a);
-            if pb.exists() && pb.is_file() {
-                initial_file = Some(fs::canonicalize(&pb).unwrap_or(pb));
+    fn select(&mut self, i: usize) {
+        if let Some(t) = self.tabs.get(self.active) {
+            unsafe {
+                let _ = ShowWindow(t.edit.hwnd, SW_HIDE);
             }
         }
-        idx += 1;
-    }
-    (initial_file, smoke_out)
-}
-
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-
-    // Handle --version
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        if let Some(pos) = args.iter().position(|a| a == "--version-file") {
-            if let Some(path) = args.get(pos + 1) {
-                let _ = fs::write(path, CURRENT_VERSION);
-            }
+        self.active = i;
+        self.light = None;
+        self.rev += 1;
+        if self.tab().pending {
+            self.current().parse();
         }
-        println!("{CURRENT_VERSION}");
-        return;
+        self.renderer.clear_image_cache();
+        self.renderer.doc_layout = None;
+        let names = self.tab_entries();
+        self.tabs_x =
+            self.renderer
+                .reveal_tab(&names, self.width as f32 / self.scale(), self.tabs_x);
+        self.title();
+        self.layout();
+        self.focus();
     }
-
-    // Handle --uninstall
-    if args.iter().any(|a| a == "--uninstall") {
-        let silent = args.iter().any(|a| a == "--silent" || a == "-s" || a == "/S");
-        let _ = installer::uninstall_app(silent);
-        return;
-    }
-
-    // Clean up leftover binary from a previous self-update
-    updater::cleanup_old_binary();
-
-    let (initial_file, smoke_test_out) = parse_cli_paths(&args);
-
-    let mut cfg = AppConfig::load();
-    let base_dir_arc = Arc::new(Mutex::new(
-        initial_file
-            .as_ref()
-            .and_then(|p| p.parent().map(Path::to_path_buf)),
-    ));
-
-    let initial_content = if let Some(ref p) = initial_file {
-        fs::read_to_string(p).unwrap_or_else(|e| format!("# 打开文件失败\n\n无法读取 `{}`：{e}\n", p.display()))
-    } else {
-        WELCOME_MD.to_string()
-    };
-
-    if let Some(ref p) = initial_file {
-        cfg.add_recent_file(&p.to_string_lossy());
-        cfg.save();
-    }
-
-    let mut state = AppState {
-        config: cfg,
-        current_path: initial_file,
-        dirty: false,
-        base_dir: Arc::clone(&base_dir_arc),
-    };
-
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
-
-    let window_icon = Icon::from_rgba(ICON_32_RGBA.to_vec(), 32, 32).ok();
-    let window = WindowBuilder::new()
-        .with_title(state.window_title())
-        .with_inner_size(LogicalSize::new(
-            state.config.window_width as f64,
-            state.config.window_height as f64,
-        ))
-        .with_min_inner_size(LogicalSize::new(720.0, 480.0))
-        .with_window_icon(window_icon)
-        .build(&event_loop)
-        .expect("创建原生窗口失败");
-
-    let data_dir = webview_data_dir();
-    let _ = fs::create_dir_all(&data_dir);
-    let mut web_context = WebContext::new(Some(data_dir));
-
-    let ipc_proxy = proxy.clone();
-    let drop_proxy = proxy.clone();
-    let proto_base_dir = Arc::clone(&base_dir_arc);
-
-    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_custom_protocol("app".into(), move |_id, request| {
-            handle_custom_protocol(request, &proto_base_dir)
-        })
-        .with_ipc_handler(move |request: Request<String>| {
-            let _ = ipc_proxy.send_event(UserEvent::Ipc(request.body().clone()));
-        })
-        .with_drag_drop_handler(move |event| {
-            if let DragDropEvent::Drop { paths, .. } = event {
-                if let Some(first) = paths.first() {
-                    if is_image_file(first) {
-                        let name = first
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("图片");
-                        let p = first.to_string_lossy().replace('\\', "/");
-                        let snippet = format!("\n![{name}]({p})\n");
-                        let _ = drop_proxy.send_event(UserEvent::InsertMarkdown(snippet));
-                    } else if is_markdown_file(first) {
-                        let _ = drop_proxy.send_event(UserEvent::OpenPath(first.clone()));
-                    }
-                }
-            }
-            false
-        })
-        .with_navigation_handler(|url| {
-            if is_internal_url(&url) {
-                return is_allowed_internal_navigation(&url);
-            }
-            let lower = url.trim().to_ascii_lowercase();
-            if lower.starts_with("http://") || lower.starts_with("https://") {
-                open_external_url(&url);
-            }
-            false
-        })
-        .with_url("app://localhost/index.html")
-        .build(&window)
-        .expect("初始化 WebView2 失败（请确认系统已安装 Microsoft Edge WebView2 Runtime）");
-
-    // Background silent update check 3 seconds after startup
-    let bg_proxy = proxy.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(3));
-        let res = updater::check_for_update();
-        let _ = bg_proxy.send_event(UserEvent::UpdateCheckFinished {
-            manual: false,
-            result: res,
+    fn add(&mut self, path: Option<PathBuf>, text: &str) -> Result<(), String> {
+        if text.contains('\0') {
+            return Err("文档含有空字符，无法作为文本安全打开。".into());
+        }
+        let bom = text.starts_with('\u{feff}');
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let edit = Editor::new(self.hwnd, text, self.dpi)?;
+        let doc = parse_markdown(text, path.as_deref().and_then(|p| p.parent()));
+        self.next += 1;
+        self.tabs.push(Tab {
+            id: self.next,
+            path,
+            edit,
+            doc,
+            bom,
+            crlf: text.contains("\r\n"),
+            dirty: false,
+            pending: false,
+            scroll: 0.,
+            toc: 0.,
+            first: 1,
         });
-    });
-
-    let mut initial_content_opt = Some(initial_content);
-
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-
-        match event {
-            Event::WindowEvent { event, .. } => match event {
-                WindowEvent::CloseRequested => {
-                    if confirm_discard_if_dirty(state.dirty) {
-                        let size = window.inner_size();
-                        let scale = window.scale_factor();
-                        let lw = (size.width as f64 / scale).round() as u32;
-                        let lh = (size.height as f64 / scale).round() as u32;
-                        if lw >= 640 && lh >= 480 {
-                            state.config.window_width = lw;
-                            state.config.window_height = lh;
-                        }
-                        state.config.save();
-                        *control_flow = ControlFlow::Exit;
-                    }
-                }
-                _ => {}
-            },
-            Event::UserEvent(user_event) => match user_event {
-                UserEvent::OpenPath(path) => {
-                    if !confirm_discard_if_dirty(state.dirty) {
-                        return;
-                    }
-                    let canonical = fs::canonicalize(&path).unwrap_or(path);
-                    match fs::read_to_string(&canonical) {
-                        Ok(text) => {
-                            state.set_current_path(Some(canonical.clone()));
-                            state.dirty = false;
-                            window.set_title(&state.window_title());
-                            eval_emit(
-                                &webview,
-                                "file_loaded",
-                                &serde_json::json!({
-                                    "path": canonical.to_string_lossy(),
-                                    "name": state.display_name(),
-                                    "content": text,
-                                    "recent_files": state.config.recent_files,
-                                }),
-                            );
-                        }
-                        Err(e) => {
-                            eval_emit(
-                                &webview,
-                                "toast",
-                                &serde_json::json!({ "kind": "error", "message": format!("打开文件失败：{e}") }),
-                            );
-                        }
-                    }
-                }
-                UserEvent::InsertMarkdown(snippet) => {
-                    eval_emit(
-                        &webview,
-                        "insert_text",
-                        &serde_json::json!({ "text": snippet }),
-                    );
-                }
-                UserEvent::UpdateCheckFinished { manual, result } => match result {
-                    Ok(info) => {
-                        eval_emit(
-                            &webview,
-                            "update_status",
-                            &serde_json::json!({
-                                "manual": manual,
-                                "ok": true,
-                                "info": info,
-                            }),
-                        );
-                    }
-                    Err(err) => {
-                        if manual {
-                            eval_emit(
-                                &webview,
-                                "update_status",
-                                &serde_json::json!({
-                                    "manual": manual,
-                                    "ok": false,
-                                    "error": err,
-                                }),
-                            );
-                        }
-                    }
-                },
-                UserEvent::UpdateProgress(pct) => {
-                    eval_emit(
-                        &webview,
-                        "update_progress",
-                        &serde_json::json!({ "percent": pct }),
-                    );
-                }
-                UserEvent::UpdateInstallFinished(result) => match result {
-                    Ok(()) => {
-                        eval_emit(
-                            &webview,
-                            "update_done",
-                            &serde_json::json!({ "ok": true }),
-                        );
-                    }
-                    Err(err) => {
-                        eval_emit(
-                            &webview,
-                            "update_done",
-                            &serde_json::json!({ "ok": false, "error": err }),
-                        );
-                    }
-                },
-                UserEvent::Ipc(raw) => {
-                    let cmd: IpcCommand = match serde_json::from_str(&raw) {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
-                    match cmd {
-                        IpcCommand::Ready => {
-                            let content = initial_content_opt
-                                .take()
-                                .unwrap_or_else(|| WELCOME_MD.to_string());
-                            let payload = InitPayload {
-                                version: CURRENT_VERSION,
-                                theme: state.config.theme.clone(),
-                                view_mode: state.config.view_mode.clone(),
-                                toc_visible: state.config.toc_visible,
-                                recent_files: state.config.recent_files.clone(),
-                                file_path: state
-                                    .current_path
-                                    .as_ref()
-                                    .map(|p| p.to_string_lossy().to_string()),
-                                file_name: state.display_name(),
-                                content,
-                                smoke_test: smoke_test_out.is_some(),
-                            };
-                            eval_emit(&webview, "init", &payload);
-                        }
-                        IpcCommand::Render { id, markdown } => {
-                            let result = render_markdown(&markdown);
-                            eval_emit(
-                                &webview,
-                                "rendered",
-                                &serde_json::json!({
-                                    "id": id,
-                                    "html": result.html,
-                                    "toc": result.toc,
-                                    "has_mermaid": result.has_mermaid,
-                                    "word_count": result.word_count,
-                                    "line_count": result.line_count,
-                                }),
-                            );
-                        }
-                        IpcCommand::NewFile { dirty } => {
-                            if !confirm_discard_if_dirty(dirty || state.dirty) {
-                                return;
-                            }
-                            state.set_current_path(None);
-                            state.dirty = false;
-                            window.set_title("未命名.md - MarkLite");
-                            eval_emit(
-                                &webview,
-                                "file_loaded",
-                                &serde_json::json!({
-                                    "path": serde_json::Value::Null,
-                                    "name": "未命名.md",
-                                    "content": "# 新文档\n\n开始写作...\n",
-                                    "recent_files": state.config.recent_files,
-                                }),
-                            );
-                        }
-                        IpcCommand::OpenFile { dirty } => {
-                            if !confirm_discard_if_dirty(dirty || state.dirty) {
-                                return;
-                            }
-                            let mut dlg = rfd::FileDialog::new()
-                                .set_title("打开 Markdown 文档")
-                                .add_filter("Markdown 文件", &["md", "markdown", "mdown", "mkd", "txt"])
-                                .add_filter("所有文件", &["*"]);
-                            if let Some(ref cur) = state.current_path {
-                                if let Some(parent) = cur.parent() {
-                                    dlg = dlg.set_directory(parent);
-                                }
-                            }
-                            if let Some(picked) = dlg.pick_file() {
-                                let _ = proxy.send_event(UserEvent::OpenPath(picked));
-                            }
-                        }
-                        IpcCommand::OpenRecent { path, dirty } => {
-                            if !confirm_discard_if_dirty(dirty || state.dirty) {
-                                return;
-                            }
-                            let pb = PathBuf::from(&path);
-                            if pb.exists() {
-                                let _ = proxy.send_event(UserEvent::OpenPath(pb));
-                            } else {
-                                state.config.recent_files.retain(|p| p != &path);
-                                state.config.save();
-                                eval_emit(
-                                    &webview,
-                                    "toast",
-                                    &serde_json::json!({ "kind": "error", "message": "文件已不存在或已被移动" }),
-                                );
-                            }
-                        }
-                        IpcCommand::SaveFile { content } => {
-                            let target = match state.current_path.clone() {
-                                Some(p) => Some(p),
-                                None => rfd::FileDialog::new()
-                                    .set_title("保存 Markdown 文档")
-                                    .set_file_name("untitled.md")
-                                    .add_filter("Markdown 文件", &["md", "markdown"])
-                                    .save_file(),
-                            };
-                            if let Some(path) = target {
-                                match fs::write(&path, &content) {
-                                    Ok(()) => {
-                                        let canonical = fs::canonicalize(&path).unwrap_or(path);
-                                        state.set_current_path(Some(canonical.clone()));
-                                        state.dirty = false;
-                                        window.set_title(&state.window_title());
-                                        eval_emit(
-                                            &webview,
-                                            "file_saved",
-                                            &serde_json::json!({
-                                                "path": canonical.to_string_lossy(),
-                                                "name": state.display_name(),
-                                                "recent_files": state.config.recent_files,
-                                            }),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        eval_emit(
-                                            &webview,
-                                            "toast",
-                                            &serde_json::json!({ "kind": "error", "message": format!("保存失败：{e}") }),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        IpcCommand::SaveAs { content } => {
-                            let mut dlg = rfd::FileDialog::new()
-                                .set_title("另存为 Markdown 文档")
-                                .add_filter("Markdown 文件", &["md", "markdown"])
-                                .add_filter("所有文件", &["*"]);
-                            if let Some(ref cur) = state.current_path {
-                                if let Some(parent) = cur.parent() {
-                                    dlg = dlg.set_directory(parent);
-                                }
-                                if let Some(name) = cur.file_name().and_then(|s| s.to_str()) {
-                                    dlg = dlg.set_file_name(name);
-                                }
-                            } else {
-                                dlg = dlg.set_file_name("untitled.md");
-                            }
-                            if let Some(path) = dlg.save_file() {
-                                match fs::write(&path, &content) {
-                                    Ok(()) => {
-                                        let canonical = fs::canonicalize(&path).unwrap_or(path);
-                                        state.set_current_path(Some(canonical.clone()));
-                                        state.dirty = false;
-                                        window.set_title(&state.window_title());
-                                        eval_emit(
-                                            &webview,
-                                            "file_saved",
-                                            &serde_json::json!({
-                                                "path": canonical.to_string_lossy(),
-                                                "name": state.display_name(),
-                                                "recent_files": state.config.recent_files,
-                                            }),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        eval_emit(
-                                            &webview,
-                                            "toast",
-                                            &serde_json::json!({ "kind": "error", "message": format!("另存失败：{e}") }),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        IpcCommand::SavePastedImage { ext, base64 } => {
-                            let safe_ext = match ext.to_ascii_lowercase().as_str() {
-                                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => ext.to_ascii_lowercase(),
-                                _ => "png".to_string(),
-                            };
-                            let bytes = match decode_base64(&base64) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    eval_emit(
-                                        &webview,
-                                        "toast",
-                                        &serde_json::json!({ "kind": "error", "message": format!("图片解码失败：{e}") }),
-                                    );
-                                    return;
-                                }
-                            };
-                            let ts = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_millis())
-                                .unwrap_or(0);
-                            let file_name = format!("paste-{ts}.{safe_ext}");
-                            let base_opt = state
-                                .current_path
-                                .as_ref()
-                                .and_then(|p| p.parent().map(Path::to_path_buf));
-                            let (save_dir, is_relative) = match base_opt {
-                                Some(ref d) => (d.join("assets"), true),
-                                None => (marklite::config::app_data_dir().join("pasted"), false),
-                            };
-                            if let Err(e) = fs::create_dir_all(&save_dir) {
-                                eval_emit(
-                                    &webview,
-                                    "toast",
-                                    &serde_json::json!({ "kind": "error", "message": format!("创建图片目录失败：{e}") }),
-                                );
-                                return;
-                            }
-                            let target = save_dir.join(&file_name);
-                            match fs::write(&target, bytes) {
-                                Ok(()) => {
-                                    let md_path = if is_relative {
-                                        relative_or_absolute(&target, base_opt.as_deref())
-                                    } else {
-                                        target.to_string_lossy().replace('\\', "/")
-                                    };
-                                    eval_emit(
-                                        &webview,
-                                        "insert_text",
-                                        &serde_json::json!({ "text": format!("![]({md_path})") }),
-                                    );
-                                    eval_emit(
-                                        &webview,
-                                        "toast",
-                                        &serde_json::json!({ "kind": "info", "message": "已保存粘贴图片并插入引用" }),
-                                    );
-                                }
-                                Err(e) => {
-                                    eval_emit(
-                                        &webview,
-                                        "toast",
-                                        &serde_json::json!({ "kind": "error", "message": format!("保存图片失败：{e}") }),
-                                    );
-                                }
-                            }
-                        }
-                        IpcCommand::SetConfig {
-                            theme,
-                            view_mode,
-                            toc_visible,
-                        } => {
-                            if let Some(t) = theme {
-                                state.config.theme = t;
-                            }
-                            if let Some(v) = view_mode {
-                                state.config.view_mode = v;
-                            }
-                            if let Some(tv) = toc_visible {
-                                state.config.toc_visible = tv;
-                            }
-                            state.config.sanitize();
-                            state.config.save();
-                        }
-                        IpcCommand::SetDirty { dirty } => {
-                            if state.dirty != dirty {
-                                state.dirty = dirty;
-                                window.set_title(&state.window_title());
-                            }
-                        }
-                        IpcCommand::CheckUpdate { manual } => {
-                            let p = proxy.clone();
-                            thread::spawn(move || {
-                                let res = updater::check_for_update();
-                                let _ = p.send_event(UserEvent::UpdateCheckFinished {
-                                    manual,
-                                    result: res,
-                                });
-                            });
-                        }
-                        IpcCommand::InstallUpdate {
-                            download_url,
-                            latest_version,
-                        } => {
-                            let p = proxy.clone();
-                            thread::spawn(move || {
-                                let p_prog = p.clone();
-                                let res = updater::perform_self_update(
-                                    &download_url,
-                                    &latest_version,
-                                    move |pct| {
-                                        let _ = p_prog.send_event(UserEvent::UpdateProgress(pct));
-                                    },
-                                );
-                                let _ = p.send_event(UserEvent::UpdateInstallFinished(res));
-                            });
-                        }
-                        IpcCommand::OpenExternal { url } => {
-                            open_external_url(&url);
-                        }
-                        IpcCommand::SmokeRendered {
-                            toc_count,
-                            html_len,
-                        } => {
-                            if let Some(ref out_path) = smoke_test_out {
-                                let _ = fs::write(
-                                    out_path,
-                                    format!("OK:toc={toc_count},html={html_len}"),
-                                );
-                            }
-                            *control_flow = ControlFlow::Exit;
-                        }
-                        IpcCommand::RestartApp => {
-                            if let Ok(exe) = std::env::current_exe() {
-                                let mut cmd = Command::new(exe);
-                                if let Some(ref cur) = state.current_path {
-                                    cmd.arg(cur);
-                                }
-                                let _ = cmd.spawn();
-                                *control_flow = ControlFlow::Exit;
-                            }
-                        }
-                    }
-                }
-            },
-            _ => {}
+        self.select(self.tabs.len() - 1);
+        Ok(())
+    }
+    fn open(&mut self, path: PathBuf) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_ref().is_some_and(|p| same_file(p, &path)))
+        {
+            self.select(idx);
+            return;
         }
-    });
+        match fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| self.add(Some(path.clone()), &text))
+        {
+            Ok(()) => self.cfg.add_recent_file(&path.to_string_lossy()),
+            Err(e) => error(self.hwnd, &format!("无法打开 {}：{e}", path.display())),
+        }
+    }
+    fn save(&mut self, ask: bool) -> bool {
+        let t = self.tab();
+        let path = if ask || t.path.is_none() {
+            let mut dlg =
+                rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown", "mdown", "txt"]);
+            if let Some(p) = &t.path {
+                if let Some(dir) = p.parent() {
+                    dlg = dlg.set_directory(dir);
+                }
+                dlg = dlg.set_file_name(t.name());
+            } else {
+                dlg = dlg.set_file_name(format!("{}.md", t.name()));
+            }
+            let Some(p) = dlg.save_file() else {
+                return false;
+            };
+            p
+        } else {
+            t.path.clone().unwrap()
+        };
+        if self.tabs.iter().any(|other| {
+            other.id != t.id && other.path.as_ref().is_some_and(|p| same_file(p, &path))
+        }) {
+            error(self.hwnd, "目标文件正在另一个标签中打开。");
+            return false;
+        }
+        let mut text = t.edit.text();
+        if t.crlf {
+            text = text.replace('\n', "\r\n");
+        }
+        if t.bom {
+            text.insert(0, '\u{feff}');
+        }
+        if let Err(e) = fs::write(&path, text) {
+            error(self.hwnd, &format!("保存失败：{e}"));
+            return false;
+        }
+        self.cfg.add_recent_file(&path.to_string_lossy());
+        let t = self.current();
+        t.path = Some(path);
+        t.dirty = false;
+        t.parse();
+        self.rev += 1;
+        self.title();
+        self.notice("已保存", false);
+        true
+    }
+    fn confirm(&mut self) -> bool {
+        if !self.tab().dirty {
+            return true;
+        }
+        let prompt = format!("是否保存对“{}”的修改？", self.tab().name());
+        match unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(prompt),
+                w!("MarkLite"),
+                MB_YESNOCANCEL | MB_ICONQUESTION,
+            )
+        } {
+            IDYES => self.save(false),
+            IDNO => true,
+            _ => false,
+        }
+    }
+    fn close_tab(&mut self, i: usize) {
+        let old = self.tab().id;
+        self.select(i);
+        if !self.confirm() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            if let Err(e) = self.add(None, "") {
+                error(self.hwnd, &e);
+                return;
+            }
+        }
+        self.tabs.remove(i);
+        let next = self
+            .tabs
+            .iter()
+            .position(|t| t.id == old)
+            .unwrap_or(i.min(self.tabs.len() - 1));
+        self.select(next);
+    }
+    fn close(&mut self) {
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].dirty {
+                self.select(i);
+                if !self.confirm() {
+                    return;
+                }
+            }
+        }
+        unsafe {
+            if !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() {
+                let mut r = RECT::default();
+                if GetWindowRect(self.hwnd, &mut r).is_ok() {
+                    self.cfg.window_width = ((r.right - r.left) as f32 / self.scale()) as u32;
+                    self.cfg.window_height = ((r.bottom - r.top) as f32 / self.scale()) as u32;
+                }
+            }
+            self.cfg.save();
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+    fn tab_entries(&self) -> Vec<TabBarEntry> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| TabBarEntry {
+                id: t.id,
+                name: t.name(),
+                dirty: t.dirty,
+                active: i == self.active,
+            })
+            .collect()
+    }
+    fn paint(&mut self) {
+        let palette = Palette::for_theme(ThemeKind::from_name(&self.cfg.theme));
+        let tabs = self.tab_entries();
+        let t = &self.tabs[self.active];
+        let (cursor_line, cursor_col) = t.edit.cursor();
+        let path = t
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| t.name());
+        let st = PaintState {
+            width_dip: self.width as f32 / self.scale(),
+            height_dip: self.height as f32 / self.scale(),
+            palette: &palette,
+            view_mode: self.mode(),
+            toc_visible: self.cfg.toc_visible,
+            split_ratio: self.cfg.split_ratio,
+            tabs: &tabs,
+            tab_scroll_x: self.tabs_x,
+            hover_pos: self.hover,
+            version: CURRENT_VERSION,
+            has_update_badge: false,
+            doc: &t.doc,
+            doc_rev: self.rev,
+            toc_scroll_y: t.toc,
+            preview_scroll_y: t.scroll,
+            editor_first_line: t.edit.first(),
+            editor_line_count: t.doc.line_count,
+            editor_line_height_dip: t.edit.line_height() / self.scale(),
+            status_path: &path,
+            cursor_line,
+            cursor_col,
+            copied_feedback: false,
+            toast: self.toast.as_ref().map(|(s, b)| (s.as_str(), *b)),
+            lightbox: self.light.as_ref(),
+            update_modal: None,
+        };
+        if let Err(e) =
+            self.renderer
+                .paint(self.hwnd, self.width, self.height, self.dpi as f32, &st)
+        {
+            eprintln!("{e}");
+        }
+        if self.mode() != ViewMode::Edit {
+            self.current().scroll = self.tab().scroll.min(self.renderer.max_preview_scroll);
+        }
+        self.tabs_x = self.tabs_x.min(self.renderer.max_tab_scroll);
+    }
+}
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+        || matches!((a.canonicalize(),b.canonicalize()),(Ok(x),Ok(y)) if x==y)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_internal_url_detection() {
-        assert!(is_internal_url("app://localhost/index.html"));
-        assert!(is_internal_url("http://app.localhost/index.html"));
-        assert!(is_internal_url("https://app.localhost/index.html#toc-0"));
-        assert!(is_internal_url("http://app.localhost"));
-        assert!(is_internal_url("about:blank"));
-        assert!(is_internal_url("data:text/html,hi"));
-        assert!(is_allowed_internal_navigation("http://app.localhost/index.html"));
-        assert!(is_allowed_internal_navigation("https://app.localhost/index.html?v=1#top"));
-        assert!(is_allowed_internal_navigation("app://localhost/"));
-        assert!(!is_allowed_internal_navigation("http://app.localhost/nonexistent.md"));
-        assert!(!is_internal_url("https://github.com/Timehsw/markdown-preview"));
-        assert!(!is_internal_url("http://example.com"));
-        assert!(!is_internal_url("http://app.localhost.evil.com/"));
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_GETMINMAXINFO => {
+            let p = &mut *(lp.0 as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            p.ptMinTrackSize = POINT {
+                x: 820 * dpi / 96,
+                y: 480 * dpi / 96,
+            };
+            return LRESULT(0);
+        }
+        WM_COMMAND if (wp.0 >> 16) == 0x300 => {
+            // Programmatic edits re-enter this procedure while the UI state is borrowed.
+            if APP.with(|cell| cell.try_borrow().is_err()) {
+                let _ = PostMessageW(Some(hwnd), CHANGED, wp, lp);
+                return LRESULT(0);
+            }
+            return proc(hwnd, CHANGED, wp, lp);
+        }
+        WM_CLOSE if APP.with(|cell| cell.try_borrow().is_err()) => return LRESULT(0),
+        _ => {}
     }
+    let result = APP.with(|cell| {
+        let mut state = cell.try_borrow_mut().ok()?;
+        let app = state.as_mut()?;
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                app.paint();
+                let _ = EndPaint(hwnd, &ps);
+            }
+            WM_SIZE => app.resize(),
+            WM_DPICHANGED => {
+                app.dpi = wp.0 as u16 as u32;
+                for t in &mut app.tabs {
+                    t.edit.dpi(app.dpi);
+                }
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                app.resize();
+            }
+            WM_CTLCOLOREDIT => {
+                let dc = HDC(wp.0 as _);
+                let p = Palette::for_theme(ThemeKind::from_name(&app.cfg.theme));
+                let bg = colorref(p.editor_bg_hex);
+                SetTextColor(dc, colorref(p.editor_fg_hex));
+                SetBkColor(dc, bg);
+                SetDCBrushColor(dc, bg);
+                return Some(LRESULT(GetStockObject(DC_BRUSH).0 as isize));
+            }
+            WM_CLOSE => app.close(),
+            WM_COPYDATA => {
+                for path in instance::receive(lp) {
+                    app.open(path);
+                }
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                app.focus();
+                return Some(LRESULT(1));
+            }
+            CHANGED => {
+                if let Some(i) = app.tabs.iter().position(|t| t.edit.hwnd.0 as isize == lp.0) {
+                    let t = &mut app.tabs[i];
+                    t.dirty = true;
+                    t.pending = true;
+                    if i == app.active {
+                        app.title();
+                        SetTimer(Some(hwnd), PARSE, 80, None);
+                    }
+                    app.redraw();
+                }
+            }
+            WM_TIMER => {
+                let _ = KillTimer(Some(hwnd), wp.0);
+                if wp.0 == PARSE && app.tab().pending {
+                    app.current().parse();
+                    app.rev += 1;
+                }
+                if wp.0 == FEEDBACK {
+                    app.toast = None;
+                }
+                app.redraw();
+            }
+            IMAGE_READY => app.redraw(),
+            WM_COMMAND => {
+                app.sync_editor();
+                app.redraw();
+            }
+            _ => return app.input(msg, wp, lp),
+        }
+        Some(LRESULT(0))
+    });
+    result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+}
 
-    #[test]
-    fn test_parse_cli_paths_skips_smoke_flag_value() {
-        let args = vec![
-            "MarkLite.exe".to_string(),
-            "--smoke-test".to_string(),
-            "C:\\temp\\res.txt".to_string(),
-        ];
-        let (init, smoke) = parse_cli_paths(&args);
-        assert!(init.is_none());
-        assert_eq!(smoke.unwrap(), PathBuf::from("C:\\temp\\res.txt"));
+unsafe fn run(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    let cfg = AppConfig::load();
+    let module: HINSTANCE = GetModuleHandleW(None).map_err(|e| e.to_string())?.into();
+    let class = w!("MarkLiteNative");
+    let wc = WNDCLASSW {
+        hInstance: module,
+        lpszClassName: class,
+        lpfnWndProc: Some(proc),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        hIcon: LoadIconW(Some(module), PCWSTR(1 as _)).unwrap_or_default(),
+        ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 {
+        return Err("无法注册窗口类".into());
+    }
+    let px = |v: u32| (v as f32 * GetDpiForSystem() as f32 / 96.) as i32;
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        class,
+        w!("MarkLite"),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        px(cfg.window_width.max(820)).min(GetSystemMetrics(SM_CXSCREEN)),
+        px(cfg.window_height).min(GetSystemMetrics(SM_CYSCREEN)),
+        None,
+        None,
+        Some(module),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut app = App {
+        hwnd,
+        cfg,
+        renderer: NativeRenderer::new(hwnd, IMAGE_READY)?,
+        tabs: vec![],
+        active: 0,
+        next: 0,
+        rev: 0,
+        dpi: GetDpiForWindow(hwnd),
+        width: 0,
+        height: 0,
+        tabs_x: 0.,
+        hover: None,
+        drag: None,
+        light: None,
+        toast: None,
+    };
+    for p in paths {
+        app.open(p);
+    }
+    if app.tabs.is_empty() {
+        app.add(None, include_str!("../assets/welcome.md"))?;
+    }
+    app.resize();
+    APP.with(|s| *s.borrow_mut() = Some(app));
+    DragAcceptFiles(hwnd, true);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    APP.with_borrow(|s| s.as_ref().unwrap().focus());
+    maintenance::set_window(hwnd);
+    if std::env::current_exe()
+        .is_ok_and(|p| same_file(&p, &marklite::installer::installed_exe_path()))
+    {
+        maintenance::check(false);
+    }
+    let mut msg = MSG::default();
+    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        if msg.message == WM_KEYDOWN
+            && APP.with_borrow_mut(|s| s.as_mut().unwrap().key(msg.wParam.0))
+        {
+            continue;
+        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        if matches!(
+            msg.message,
+            WM_KEYUP | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_VSCROLL
+        ) {
+            APP.with_borrow_mut(|s| {
+                let a = s.as_mut().unwrap();
+                if a.tab().edit.hwnd == msg.hwnd {
+                    a.sync_editor();
+                    a.redraw();
+                }
+            });
+        }
+    }
+    Ok(APP.with(|s| {
+        s.take()
+            .unwrap()
+            .tabs
+            .into_iter()
+            .filter_map(|t| t.path)
+            .collect()
+    }))
+}
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if !maintenance::startup() {
+            return;
+        }
+        let paths: Vec<_> = std::env::args_os()
+            .skip(1)
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        if instance::forward(&paths) {
+            return;
+        }
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = run(paths);
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        instance::release();
+        match result {
+            Ok(paths) => maintenance::restart_if_requested(paths),
+            Err(e) => error(HWND::default(), &e),
+        }
     }
 }
