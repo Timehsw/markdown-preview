@@ -1,6 +1,6 @@
 [package]
 name = "marklite"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "小巧极速的原生 Windows Markdown 编辑器，支持同屏编辑、目录跳转、Mermaid 流程图、图片预览与自动更新"
 repository = "https://github.com/Timehsw/markdown-preview"

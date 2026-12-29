@@ -102,6 +102,10 @@ enum IpcCommand {
     OpenExternal {
         url: String,
     },
+    SmokeRendered {
+        toc_count: usize,
+        html_len: usize,
+    },
     RestartApp,
 }
 
@@ -115,6 +119,7 @@ struct InitPayload {
     file_path: Option<String>,
     file_name: String,
     content: String,
+    smoke_test: bool,
 }
 
 struct AppState {
@@ -361,11 +366,89 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn open_external_url(url: &str) {
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        let _ = Command::new("cmd.exe").args(["/C", "start", "", url]).spawn();
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn is_internal_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("app://")
+        || lower == "http://app.localhost"
+        || lower.starts_with("http://app.localhost/")
+        || lower == "https://app.localhost"
+        || lower.starts_with("https://app.localhost/")
+        || lower == "about:blank"
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+}
+
+fn is_allowed_internal_navigation(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower == "about:blank" || lower.starts_with("data:") || lower.starts_with("blob:") {
+        return true;
     }
+    let path_part = if let Some(rest) = lower.strip_prefix("app://localhost") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("http://app.localhost") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("https://app.localhost") {
+        rest
+    } else {
+        return false;
+    };
+    let clean_path = path_part
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    clean_path.is_empty() || clean_path == "/" || clean_path == "/index.html"
+}
+
+fn open_external_url(url: &str) {
+    if is_internal_url(url) {
+        return;
+    }
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let mut cmd = Command::new("rundll32.exe");
+        cmd.args(["url.dll,FileProtocolHandler", url.trim()]);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.spawn();
+    }
+}
+
+fn parse_cli_paths(args: &[String]) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut smoke_out: Option<PathBuf> = None;
+    let mut initial_file: Option<PathBuf> = None;
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let a = &args[idx];
+        if a == "--smoke-test" {
+            if let Some(p) = args.get(idx + 1) {
+                smoke_out = Some(PathBuf::from(p));
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if a == "--version-file" {
+            idx += 2;
+            continue;
+        }
+        if !a.starts_with('-') && initial_file.is_none() {
+            let pb = PathBuf::from(a);
+            if pb.exists() && pb.is_file() {
+                initial_file = Some(fs::canonicalize(&pb).unwrap_or(pb));
+            }
+        }
+        idx += 1;
+    }
+    (initial_file, smoke_out)
 }
 
 fn main() {
@@ -392,13 +475,7 @@ fn main() {
     // Clean up leftover binary from a previous self-update
     updater::cleanup_old_binary();
 
-    let initial_file: Option<PathBuf> = args
-        .iter()
-        .skip(1)
-        .find(|a| !a.starts_with('-'))
-        .map(PathBuf::from)
-        .filter(|p| p.exists() && p.is_file())
-        .map(|p| fs::canonicalize(&p).unwrap_or(p));
+    let (initial_file, smoke_test_out) = parse_cli_paths(&args);
 
     let mut cfg = AppConfig::load();
     let base_dir_arc = Arc::new(Mutex::new(
@@ -474,15 +551,14 @@ fn main() {
             false
         })
         .with_navigation_handler(|url| {
-            let lower = url.to_ascii_lowercase();
-            if lower.starts_with("app://") || lower == "about:blank" || lower.starts_with("data:") {
-                true
-            } else if lower.starts_with("http://") || lower.starts_with("https://") {
-                open_external_url(&url);
-                false
-            } else {
-                false
+            if is_internal_url(&url) {
+                return is_allowed_internal_navigation(&url);
             }
+            let lower = url.trim().to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                open_external_url(&url);
+            }
+            false
         })
         .with_url("app://localhost/index.html")
         .build(&window)
@@ -631,6 +707,7 @@ fn main() {
                                     .map(|p| p.to_string_lossy().to_string()),
                                 file_name: state.display_name(),
                                 content,
+                                smoke_test: smoke_test_out.is_some(),
                             };
                             eval_emit(&webview, "init", &payload);
                         }
@@ -897,6 +974,18 @@ fn main() {
                         IpcCommand::OpenExternal { url } => {
                             open_external_url(&url);
                         }
+                        IpcCommand::SmokeRendered {
+                            toc_count,
+                            html_len,
+                        } => {
+                            if let Some(ref out_path) = smoke_test_out {
+                                let _ = fs::write(
+                                    out_path,
+                                    format!("OK:toc={toc_count},html={html_len}"),
+                                );
+                            }
+                            *control_flow = ControlFlow::Exit;
+                        }
                         IpcCommand::RestartApp => {
                             if let Ok(exe) = std::env::current_exe() {
                                 let mut cmd = Command::new(exe);
@@ -913,4 +1002,38 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_internal_url_detection() {
+        assert!(is_internal_url("app://localhost/index.html"));
+        assert!(is_internal_url("http://app.localhost/index.html"));
+        assert!(is_internal_url("https://app.localhost/index.html#toc-0"));
+        assert!(is_internal_url("http://app.localhost"));
+        assert!(is_internal_url("about:blank"));
+        assert!(is_internal_url("data:text/html,hi"));
+        assert!(is_allowed_internal_navigation("http://app.localhost/index.html"));
+        assert!(is_allowed_internal_navigation("https://app.localhost/index.html?v=1#top"));
+        assert!(is_allowed_internal_navigation("app://localhost/"));
+        assert!(!is_allowed_internal_navigation("http://app.localhost/nonexistent.md"));
+        assert!(!is_internal_url("https://github.com/Timehsw/markdown-preview"));
+        assert!(!is_internal_url("http://example.com"));
+        assert!(!is_internal_url("http://app.localhost.evil.com/"));
+    }
+
+    #[test]
+    fn test_parse_cli_paths_skips_smoke_flag_value() {
+        let args = vec![
+            "MarkLite.exe".to_string(),
+            "--smoke-test".to_string(),
+            "C:\\temp\\res.txt".to_string(),
+        ];
+        let (init, smoke) = parse_cli_paths(&args);
+        assert!(init.is_none());
+        assert_eq!(smoke.unwrap(), PathBuf::from("C:\\temp\\res.txt"));
+    }
 }

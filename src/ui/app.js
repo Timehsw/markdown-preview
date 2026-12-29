@@ -21,6 +21,7 @@
     mermaidCache: new Map(),      // `${theme}:${hash(code)}` -> svgString
     mermaidLastGood: new Map(),   // blockIdx -> svgString
     latestUpdate: null,
+    smokeTest: false,
     syncLock: null,               // 'editor' | 'preview' | null
     syncTimer: null,
     renderTimer: null,
@@ -322,7 +323,39 @@
       wrap.appendChild(btn);
     });
 
-    // 2. Attach image error fallback & lightbox click
+    // 2. Intercept links cleanly so preview never navigates the app shell to a 404
+    el.previewContent.querySelectorAll('a').forEach((a) => {
+      a.addEventListener('click', (e) => {
+        const href = (a.getAttribute('href') || '').trim();
+        if (!href) {
+          e.preventDefault();
+          return;
+        }
+        if (href.startsWith('#')) {
+          e.preventDefault();
+          const targetId = decodeURIComponent(href.slice(1));
+          const target = document.getElementById(targetId);
+          if (target) {
+            acquireSyncLock('preview', 500);
+            el.previewScroll.scrollTo({ top: Math.max(0, target.offsetTop - 20), behavior: 'smooth' });
+          }
+          return;
+        }
+        const lower = href.toLowerCase();
+        if (
+          (lower.startsWith('http://') || lower.startsWith('https://')) &&
+          !lower.startsWith('http://app.localhost') &&
+          !lower.startsWith('https://app.localhost')
+        ) {
+          e.preventDefault();
+          post({ cmd: 'open_external', url: href });
+          return;
+        }
+        e.preventDefault();
+      });
+    });
+
+    // 3. Attach image error fallback & lightbox click
     el.previewContent.querySelectorAll('img').forEach((img) => {
       img.addEventListener('error', () => {
         const badge = document.createElement('span');
@@ -900,6 +933,7 @@
           state.fileName = payload.file_name || '欢迎使用 MarkLite.md';
           state.recentFiles = payload.recent_files || [];
           state.dirty = false;
+          state.smokeTest = !!payload.smoke_test;
           el.editor.value = payload.content || '';
           applyTheme(payload.theme || 'github', false);
           applyViewMode(payload.view_mode || 'split', false);
@@ -945,6 +979,14 @@
           renderToc(payload.toc || []);
           if (state.hasMermaid) {
             scheduleMermaidRender(state.mermaidReady ? 120 : 20);
+          }
+          if (state.smokeTest) {
+            state.smokeTest = false;
+            post({
+              cmd: 'smoke_rendered',
+              toc_count: (payload.toc || []).length,
+              html_len: (payload.html || '').length,
+            });
           }
           break;
 
