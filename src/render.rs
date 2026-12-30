@@ -1,5 +1,6 @@
 pub mod export_image;
 pub mod export_menu;
+mod reader;
 pub mod recent;
 mod strip;
 mod update;
@@ -120,6 +121,7 @@ pub enum UpdateModalState {
 
 #[derive(Debug, Clone)]
 pub enum UiHit {
+    Pdf(crate::pdf::Action),
     Minimize,
     Maximize,
     CloseWindow,
@@ -277,6 +279,7 @@ fn layout_window(blocks: usize, top: f32, height: f32) -> (f32, f32) {
 }
 
 pub struct PaintState<'a> {
+    pub pdf: Option<&'a crate::pdf::View>,
     pub width_dip: f32,
     pub height_dip: f32,
     pub palette: &'a Palette,
@@ -436,6 +439,8 @@ pub struct NativeRenderer {
     remote_downloads: Arc<Mutex<HashMap<String, Result<Vec<u8>, ()>>>>,
     // Last frame interactive hit zones
     ui_hits: Vec<HitZone>,
+    pdf_tiles: HashMap<crate::pdf::Tile, Option<ID2D1Bitmap>>,
+    pdf_presented: std::collections::HashSet<crate::pdf::Tile>,
     preview_hits: Vec<HitZone>, // in preview viewport coordinates
     pub preview_scrollbar_track: Option<FRect>,
     pub max_preview_scroll: f32,
@@ -499,6 +504,8 @@ impl NativeRenderer {
                 remote_sizes: HashMap::new(),
                 remote_downloads: Arc::new(Mutex::new(HashMap::new())),
                 ui_hits: Vec::with_capacity(64),
+                pdf_tiles: HashMap::new(),
+                pdf_presented: Default::default(),
                 preview_hits: Vec::with_capacity(32),
                 preview_scrollbar_track: None,
                 max_preview_scroll: 0.0,
@@ -513,6 +520,8 @@ impl NativeRenderer {
     /// Release the full-resolution back buffer and device resources when minimized.
     /// The document and its measured scroll anchors survive until the next paint.
     pub fn suspend(&mut self) {
+        self.pdf_tiles.clear();
+        self.pdf_presented.clear();
         self.images.clear();
         self.brush = None;
         self.rt = None;
@@ -527,6 +536,8 @@ impl NativeRenderer {
     }
 
     pub fn clear_image_cache(&mut self) {
+        self.pdf_tiles.clear();
+        self.pdf_presented.clear();
         self.images.clear();
         self.remote_sizes.clear();
         self.mermaid_cache.clear();
@@ -660,7 +671,7 @@ impl NativeRenderer {
         );
 
         // Rebuild cached document layout only if needed
-        if let Some(pr) = panes.preview_rect {
+        if let Some(pr) = panes.preview_rect.filter(|_| st.pdf.is_none()) {
             let w_key = (pr.w * 2.0).round() as i32;
             let need_rebuild = match self.doc_layout {
                 Some(ref dl) => {
@@ -696,7 +707,7 @@ impl NativeRenderer {
             self.draw_toolbar(&rt, &brush, st);
 
             // 3. Left TOC Sidebar
-            if let Some(toc_r) = panes.toc_rect {
+            if let Some(toc_r) = panes.toc_rect.filter(|_| st.pdf.is_none()) {
                 self.draw_toc(&rt, &brush, st, toc_r);
             }
 
@@ -739,7 +750,9 @@ impl NativeRenderer {
             }
 
             // 6. Markdown Preview Pane
-            if let Some(pr) = panes.preview_rect {
+            if let Some(pdf) = st.pdf {
+                self.draw_pdf(&rt, &brush, st, &panes, pdf, dpi / 96.);
+            } else if let Some(pr) = panes.preview_rect {
                 self.draw_preview_pane(&rt, &brush, st, pr);
             }
 
@@ -875,7 +888,16 @@ impl NativeRenderer {
                     brush,
                     tr.x + 9.,
                     tr.y + 7.,
-                    if tab.active { pal.accent } else { pal.ui_muted },
+                    if Path::new(&tab.name)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                    {
+                        rgb(0xC14538)
+                    } else if tab.active {
+                        pal.accent
+                    } else {
+                        pal.ui_muted
+                    },
                 );
             }
 
@@ -1254,14 +1276,23 @@ impl NativeRenderer {
             pal.ui_muted,
         );
 
-        let right_info = format!(
-            "第 {} 行, 第 {} 列   |   {} 行 · {} 字   |   {}",
-            st.cursor_line,
-            st.cursor_col,
-            st.doc.line_count,
-            st.doc.word_count,
-            pal.kind.label()
-        );
+        let right_info = if let Some(pdf) = st.pdf {
+            format!(
+                "第 {} / {} 页     |     {}%     |     PDF · 只读",
+                pdf.page_number(),
+                pdf.page_count(),
+                pdf.percent()
+            )
+        } else {
+            format!(
+                "第 {} 行, 第 {} 列   |   {} 行 · {} 字   |   {}",
+                st.cursor_line,
+                st.cursor_col,
+                st.doc.line_count,
+                st.doc.word_count,
+                pal.kind.label()
+            )
+        };
         let rw = measure_single_line_width(&self.dwrite, &self.fmt_ui_small, &right_info) + 8.0;
         draw_clipped_text(
             rt,

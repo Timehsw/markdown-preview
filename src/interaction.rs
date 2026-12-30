@@ -105,6 +105,11 @@ impl App {
             return;
         }
         match hit {
+            UiHit::Pdf(a) => {
+                self.reader_action(a);
+                self.focus();
+                return;
+            }
             UiHit::BtnExport => self.export_dialog(false),
             UiHit::UpdPrimary => maintenance::primary(&mut self.update),
             UiHit::UpdClose => maintenance::dismiss(&mut self.update),
@@ -125,6 +130,11 @@ impl App {
             }
             UiHit::BtnOpen => {
                 if let Some(paths) = rfd::FileDialog::new()
+                    .add_filter(
+                        "支持的文档",
+                        &["md", "markdown", "mdown", "mkd", "txt", "pdf"],
+                    )
+                    .add_filter("PDF", &["pdf"])
                     .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "txt"])
                     .add_filter("所有文件", &["*"])
                     .pick_files()
@@ -135,6 +145,9 @@ impl App {
             UiHit::BtnRecent => self.recent(),
             UiHit::BtnSave | UiHit::BtnSaveAs => {
                 self.save(matches!(hit, UiHit::BtnSaveAs));
+            }
+            UiHit::BtnToc if self.tab().pdf.is_some() => {
+                self.cfg.pdf_sidebar = !self.cfg.pdf_sidebar
             }
             UiHit::BtnToc => self.cfg.toc_visible = !self.cfg.toc_visible,
             UiHit::ViewMode(m) => self.cfg.view_mode = m.as_name().into(),
@@ -230,6 +243,9 @@ impl App {
         }
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+        if self.reader_key(key, ctrl, shift) {
+            return true;
+        }
         if self.light.is_some() {
             match key {
                 27 => self.act(UiHit::LbClose),
@@ -286,6 +302,15 @@ impl App {
     }
     fn drag_to(&mut self, x: f32, y: f32) {
         match self.drag {
+            Some(Drag::PdfPan(px, py)) => {
+                if let Some(v) = self.current().pdf.as_mut() {
+                    v.scroll(py - y, px - x);
+                    self.drag = Some(Drag::PdfPan(x, y));
+                }
+            }
+            Some(Drag::PdfScroll(sidebar, delta)) => {
+                self.reader_bar(sidebar, y, Some(delta));
+            }
             Some(Drag::Split) => {
                 let start = self.panes().toc_rect.map_or(0., |r| r.w);
                 self.cfg.split_ratio = ((x - start)
@@ -349,7 +374,12 @@ impl App {
                         .to_string_lossy()
                         .to_lowercase();
                     match ext.as_str() {
+                        "pdf" => self.open(path),
                         "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp" | "tif" | "tiff" => {
+                            if self.tab().pdf.is_some() {
+                                self.notice("图片只能插入 Markdown 文档", false);
+                                continue;
+                            }
                             let md = images::reference(&path, self.tab().path.as_deref());
                             if let Some(ed) = self.mount_editor() {
                                 ed.replace(&md);
@@ -368,6 +398,14 @@ impl App {
                 } else if (TOOLBAR_H..TOP_CHROME_H).contains(&y) {
                     self.tabs_x =
                         (self.tabs_x - steps * 100.).clamp(0., self.renderer.max_tab_scroll);
+                } else if self.tab().pdf.is_some() {
+                    self.reader_wheel(
+                        x,
+                        y,
+                        steps,
+                        GetKeyState(VK_CONTROL.0 as i32) < 0 || wp.0 & 8 != 0,
+                        GetKeyState(VK_SHIFT.0 as i32) < 0 || wp.0 & 4 != 0,
+                    );
                 } else if self.panes().toc_rect.is_some_and(|r| r.contains(x, y)) {
                     self.current().toc =
                         (self.tab().toc - steps * 64.).clamp(0., self.renderer.max_toc_scroll);
@@ -393,6 +431,14 @@ impl App {
                 let cursor = match self.renderer.hit_test(x, y) {
                     Some(UiHit::Splitter) => IDC_SIZEWE,
                     Some(UiHit::LbStage) => IDC_SIZEALL,
+                    Some(UiHit::Pdf(PdfAction::GoTo)) => IDC_IBEAM,
+                    Some(UiHit::Pdf(PdfAction::Pan)) => {
+                        if self.drag.is_some() {
+                            IDC_SIZEALL
+                        } else {
+                            IDC_ARROW
+                        }
+                    }
                     Some(_) => IDC_HAND,
                     None => IDC_ARROW,
                 };
@@ -405,7 +451,17 @@ impl App {
             0x02a3 | 0x02a2 => self.hover = None,
             WM_LBUTTONDOWN => {
                 let hit = self.renderer.hit_test(x, y);
+                if self.tab().pdf.as_ref().is_some_and(|v| v.entering())
+                    && !matches!(hit, Some(UiHit::Pdf(PdfAction::GoTo)))
+                {
+                    self.reader_action(PdfAction::Cancel);
+                }
                 self.drag = match hit {
+                    Some(UiHit::Pdf(PdfAction::Pan)) => Some(Drag::PdfPan(x, y)),
+                    Some(UiHit::Pdf(a @ (PdfAction::Scroll | PdfAction::SidebarScroll))) => {
+                        let side = a == PdfAction::SidebarScroll;
+                        Some(Drag::PdfScroll(side, self.reader_bar(side, y, None)))
+                    }
                     Some(UiHit::Splitter) => Some(Drag::Split),
                     Some(UiHit::PreviewScrollbar) => Some(Drag::Scroll),
                     Some(UiHit::LbStage) => Some(Drag::Pan(x, y)),

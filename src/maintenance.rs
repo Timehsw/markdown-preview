@@ -38,7 +38,7 @@ static REPLACING: Mutex<()> = Mutex::new(());
 
 fn notice(text: &str, level: MessageLevel) {
     MessageDialog::new()
-        .set_title("MarkLite")
+        .set_title("DuoLeaf 双叶")
         .set_level(level)
         .set_description(text)
         .show();
@@ -249,7 +249,7 @@ pub fn restart_if_requested(paths: impl IntoIterator<Item = impl AsRef<OsStr>>) 
             std::env::current_exe().and_then(|exe| Command::new(exe).args(paths).spawn())
         {
             notice(
-                &format!("更新已安装，请手动重新启动 MarkLite：{e}"),
+                &format!("更新已安装，请手动重新启动 DuoLeaf 双叶：{e}"),
                 MessageLevel::Error,
             );
         }

@@ -36,6 +36,9 @@ try {
     Write-Output "=== [4/4] 复制交付物到 dist/ ==="
     Copy-Item $mainExe (Join-Path $distDir "MarkLite.exe") -Force
     Copy-Item $setupExe (Join-Path $distDir "MarkLite-Setup.exe") -Force
+    # Retain MarkLite release assets for installed clients and their updater.
+    Copy-Item $mainExe (Join-Path $distDir "DuoLeaf.exe") -Force
+    Copy-Item $setupExe (Join-Path $distDir "DuoLeaf-Setup.exe") -Force
 
     $mainSize = [math]::Round((Get-Item (Join-Path $distDir "MarkLite.exe")).Length / 1MB, 2)
     $setupSize = [math]::Round((Get-Item (Join-Path $distDir "MarkLite-Setup.exe")).Length / 1MB, 2)

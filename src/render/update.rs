@@ -78,7 +78,10 @@ impl Content {
                     c.primary = Some("立即更新");
                 } else {
                     c.title = "已是最新版本".into();
-                    c.subtitle = format!("当前使用 MarkLite v{}，无需更新。", info.current_version);
+                    c.subtitle = format!(
+                        "当前使用 DuoLeaf 双叶 v{}，无需更新。",
+                        info.current_version
+                    );
                     c.secondary = "知道了";
                 }
                 // A development build can be newer than the latest public release.
@@ -230,15 +233,18 @@ impl NativeRenderer {
         fill_round_rect(rt, b, card, 13., p.seg_active_bg);
         stroke_round_rect(rt, b, card, 13., 1., p.chrome_border);
         // Brand mark, heading and dismiss button.
-        fill_round_rect(rt, b, rect(x, y + 2., 25., 25.), 6., accent);
-        draw_centered_text(
-            rt,
-            b,
-            &self.fmt_ui_bold,
-            if c.error { "!" } else { "M" },
-            rect(x, y + 2., 25., 25.),
-            rgb(0xffffff),
-        );
+        self.draw_brand(rt, rect(x, y + 2., 25., 25.));
+        if c.error {
+            fill_ellipse(rt, b, x + 23., y + 24., 7., 7., accent);
+            draw_centered_text(
+                rt,
+                b,
+                &self.fmt_ui_small,
+                "!",
+                rect(x + 16., y + 16., 14., 15.),
+                rgb(0xffffff),
+            );
+        }
         let title_fmt = create_format(&self.dwrite, "Microsoft YaHei UI", 17., true, true)
             .unwrap_or_else(|_| self.fmt_ui_bold.clone());
         draw_clipped_text(
@@ -427,6 +433,7 @@ mod tests {
             .unwrap();
             for palette in [Palette::github(), Palette::paper()] {
                 let st = PaintState {
+                    pdf: None,
                     width_dip: 820.,
                     height_dip: 470.,
                     palette: &palette,

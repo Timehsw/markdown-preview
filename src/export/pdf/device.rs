@@ -163,7 +163,7 @@ impl Device {
         let filename = HSTRING::from(path.as_os_str());
         let info = DOCINFOW {
             cbSize: size_of::<DOCINFOW>() as i32,
-            lpszDocName: w!("MarkLite PDF"),
+            lpszDocName: w!("DuoLeaf PDF"),
             lpszOutput: PCWSTR(filename.as_ptr()),
             ..Default::default()
         };

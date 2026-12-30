@@ -12,6 +12,8 @@ pub struct AppConfig {
     pub toc_visible: bool,
     pub split_ratio: f32,
     pub recent_files: Vec<String>,
+    pub pdf_positions: Vec<(String, crate::pdf::Position)>,
+    pub pdf_sidebar: bool,
     pub window_width: u32,
     pub window_height: u32,
 }
@@ -24,6 +26,8 @@ impl Default for AppConfig {
             toc_visible: true,
             split_ratio: 0.48,
             recent_files: Vec::new(),
+            pdf_positions: Vec::new(),
+            pdf_sidebar: true,
             window_width: 1280,
             window_height: 820,
         }
@@ -105,6 +109,7 @@ impl AppConfig {
         // Disconnected network shares and removable drives must not block startup.
         // Opening a recent entry performs the real availability check.
         self.recent_files.retain(|p| !p.trim().is_empty());
+        self.pdf_positions.truncate(32);
         self.recent_files.truncate(MAX_RECENT_FILES);
     }
 }

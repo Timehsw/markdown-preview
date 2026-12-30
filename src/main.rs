@@ -6,11 +6,13 @@ mod instance;
 mod interaction;
 mod maintenance;
 mod publish;
+mod reader;
 
 use editor::{Editor, Source};
 use marklite::{
     config::AppConfig,
     markdown::{parse_markdown, ParsedDoc},
+    pdf::{self, Action as PdfAction, View as PdfView},
     render::*,
     theme::{colorref, Palette, ThemeKind},
     updater::CURRENT_VERSION,
@@ -31,9 +33,11 @@ const CHANGED: u32 = WM_APP + 2;
 const PARSE: usize = 1;
 const FEEDBACK: usize = 2;
 const EXPORT_POLL: usize = 3;
+const PDF_IDLE: usize = 4;
 thread_local! { static APP:RefCell<Option<App>>=const {RefCell::new(None)}; }
 
 struct Tab {
+    pdf: Option<Box<PdfView>>,
     id: u64,
     path: Option<PathBuf>,
     canonical: Option<PathBuf>,
@@ -100,6 +104,7 @@ mod source_tests {
             .unwrap()
         };
         let mut tab = Tab {
+            pdf: None,
             id: 1,
             path: None,
             canonical: None,
@@ -137,6 +142,8 @@ mod source_tests {
 }
 
 enum Drag {
+    PdfPan(f32, f32),
+    PdfScroll(bool, f32),
     Split,
     Scroll,
     Pan(f32, f32),
@@ -165,7 +172,7 @@ fn error(hwnd: HWND, msg: &str) {
         MessageBoxW(
             Some(hwnd),
             &HSTRING::from(msg),
-            w!("MarkLite"),
+            w!("DuoLeaf 双叶"),
             MB_ICONERROR,
         );
     }
@@ -181,6 +188,9 @@ impl App {
         self.dpi as f32 / 96.
     }
     fn mode(&self) -> ViewMode {
+        if self.tab().pdf.is_some() {
+            return ViewMode::Preview;
+        }
         ViewMode::from_name(&self.cfg.view_mode)
     }
     fn panes(&self) -> PaneGeometry {
@@ -188,7 +198,7 @@ impl App {
             self.width as f32 / self.scale(),
             self.height as f32 / self.scale(),
             self.mode(),
-            self.cfg.toc_visible,
+            self.sidebar(),
             self.cfg.split_ratio,
         )
     }
@@ -209,7 +219,7 @@ impl App {
             let _ = SetWindowTextW(
                 self.hwnd,
                 &HSTRING::from(format!(
-                    "{}{} — MarkLite",
+                    "{}{} — DuoLeaf 双叶",
                     if t.dirty { "*" } else { "" },
                     t.name()
                 )),
@@ -217,6 +227,9 @@ impl App {
         }
     }
     fn mount_editor(&mut self) -> Option<&Editor> {
+        if self.tab().pdf.is_some() {
+            return None;
+        }
         let (hwnd, dpi) = (self.hwnd, self.dpi);
         match self.current().edit.mount(hwnd, dpi) {
             Ok(ed) => Some(ed),
@@ -227,6 +240,11 @@ impl App {
         }
     }
     fn layout(&mut self) {
+        if let Some(pane) = self.panes().preview_rect {
+            if let Some(v) = self.current().pdf.as_mut() {
+                v.resize(pane.w, pane.h);
+            }
+        }
         unsafe {
             if let Some(r) = self
                 .panes()
@@ -286,7 +304,14 @@ impl App {
                 .reveal_tab(&names, self.width as f32 / self.scale(), self.tabs_x);
     }
     fn select(&mut self, i: usize) {
+        // Re-selecting the current PDF (also via Recent and WM_COPYDATA) must
+        // not invalidate any decoded tiles or reset its viewport.
+        if self.active == i && self.tabs[i].pdf.as_ref().is_some_and(|v| v.running()) {
+            self.focus();
+            return;
+        }
         if self.active != i {
+            self.park_reader();
             if let Some(t) = self.tabs.get_mut(self.active) {
                 // The source, not this disposable preview, owns unsaved changes.
                 t.doc = None;
@@ -298,9 +323,12 @@ impl App {
             }
         }
         self.active = i;
+        self.drag = None;
         self.light = None;
         self.rev += 1;
-        if self.tab().pending || self.tab().doc.is_none() {
+        if self.tab().pdf.is_some() {
+            self.activate_reader();
+        } else if self.tab().pending || self.tab().doc.is_none() {
             self.current().parse();
         }
         self.renderer.clear_image_cache();
@@ -333,6 +361,7 @@ impl App {
         }
         self.next += 1;
         self.tabs.push(Tab {
+            pdf: None,
             id: self.next,
             path,
             canonical,
@@ -374,6 +403,22 @@ impl App {
         }) {
             return Some(idx);
         }
+        if reader::is_pdf(&path) {
+            let key = canonical.as_ref().unwrap_or(&path).to_string_lossy();
+            let saved = self
+                .cfg
+                .pdf_positions
+                .iter()
+                .find(|(p, _)| p.eq_ignore_ascii_case(&key))
+                .map(|(_, pos)| pos.clone())
+                .unwrap_or_default();
+            let idx = self
+                .queue(Some(path.clone()), canonical, String::new())
+                .ok()?;
+            self.tabs[idx].pdf = Some(Box::new(PdfView::new(saved)));
+            self.cfg.add_recent_file(&path.to_string_lossy());
+            return Some(idx);
+        }
         match fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|text| self.queue(Some(path.clone()), canonical, text))
@@ -389,6 +434,10 @@ impl App {
         }
     }
     fn save(&mut self, ask: bool) -> bool {
+        if self.tab().pdf.is_some() {
+            self.notice("PDF 仅供阅读，原文件不会被修改", false);
+            return false;
+        }
         let t = self.tab();
         let path = if ask || t.path.is_none() {
             let mut dlg =
@@ -408,6 +457,13 @@ impl App {
         } else {
             t.path.clone().unwrap()
         };
+        if reader::is_pdf(&path) {
+            error(
+                self.hwnd,
+                "请使用「导出」生成 PDF，不能用 Markdown 覆盖 PDF 文件。",
+            );
+            return false;
+        }
         if self.tabs.iter().any(|other| {
             other.id != t.id && other.path.as_ref().is_some_and(|p| same_file(p, &path))
         }) {
@@ -438,7 +494,7 @@ impl App {
             MessageBoxW(
                 Some(self.hwnd),
                 &HSTRING::from(prompt),
-                w!("MarkLite"),
+                w!("DuoLeaf 双叶"),
                 MB_YESNOCANCEL | MB_ICONQUESTION,
             )
         } {
@@ -469,7 +525,11 @@ impl App {
                 return;
             }
         }
+        if self.active == i {
+            self.park_reader();
+        }
         self.tabs.remove(i);
+        self.active = usize::MAX;
         let next = self
             .tabs
             .iter()
@@ -492,6 +552,7 @@ impl App {
                 }
             }
         }
+        self.park_reader();
         unsafe {
             if !IsZoomed(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() {
                 let mut r = RECT::default();
@@ -540,7 +601,13 @@ impl App {
         let tabs = self.tab_entries();
         let t = &self.tabs[self.active];
         let editor = t.edit.editor();
-        let doc = t.doc.as_ref().expect("selected tab has a parsed preview");
+        let empty = ParsedDoc {
+            blocks: Vec::new(),
+            toc: Vec::new(),
+            word_count: 0,
+            line_count: 0,
+        };
+        let doc = t.doc.as_ref().unwrap_or(&empty);
         let (cursor_line, cursor_col) = editor.map_or((1, 1), Editor::cursor);
         let path = t
             .path
@@ -548,11 +615,12 @@ impl App {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| t.name());
         let st = PaintState {
+            pdf: t.pdf.as_deref(),
             width_dip: self.width as f32 / self.scale(),
             height_dip: self.height as f32 / self.scale(),
             palette: &palette,
             view_mode: self.mode(),
-            toc_visible: self.cfg.toc_visible,
+            toc_visible: self.sidebar(),
             split_ratio: self.cfg.split_ratio,
             tabs: &tabs,
             tab_scroll_x: self.tabs_x,
@@ -633,7 +701,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 app.paint(dc);
                 let _ = EndPaint(hwnd, &ps);
             }
-            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => app.renderer.suspend(),
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => {
+                app.park_reader();
+                app.renderer.suspend();
+            }
+            WM_SIZE if app.tab().pdf.is_some() => {
+                app.activate_reader();
+                app.resize();
+            }
             WM_SIZE => app.resize(),
             WM_DPICHANGED => {
                 app.dpi = wp.0 as u16 as u32;
@@ -664,6 +739,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return Some(LRESULT(GetStockObject(DC_BRUSH).0 as isize));
             }
             WM_CLOSE => app.close(),
+            WM_KILLFOCUS if app.tab().pdf.as_ref().is_some_and(|v| v.entering()) => {
+                app.reader_action(PdfAction::Cancel)
+            }
             WM_COPYDATA => {
                 app.open_many(instance::receive(lp));
                 if IsIconic(hwnd).as_bool() {
@@ -691,6 +769,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             maintenance::UPDATE_EVENT => app.receive_update(),
             WM_TIMER if wp.0 == EXPORT_POLL => app.poll_export(),
+            WM_TIMER if wp.0 == PDF_IDLE => {
+                let _ = KillTimer(Some(hwnd), PDF_IDLE);
+                if app.tab().pdf.is_none() || IsIconic(hwnd).as_bool() {
+                    reader::release_idle_heap();
+                }
+            }
             WM_TIMER => {
                 let _ = KillTimer(Some(hwnd), wp.0);
                 if wp.0 == PARSE && app.tab().pending {
@@ -703,6 +787,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 app.redraw();
             }
             IMAGE_READY => app.redraw(),
+            pdf::READY => app.reader_events(),
             WM_COMMAND => {
                 app.sync_editor();
                 app.redraw();
@@ -733,7 +818,7 @@ unsafe fn run(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         class,
-        w!("MarkLite"),
+        w!("DuoLeaf 双叶"),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -787,12 +872,21 @@ unsafe fn run(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
         .is_ok_and(|p| same_file(&p, &marklite::installer::installed_exe_path()))
     {
         maintenance::check(false);
+        let _ = std::thread::Builder::new()
+            .name("installed-migration".into())
+            .spawn(marklite::installer::migrate_if_installed);
     }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         // A native file picker or popup menu may have consumed the notification
         // in its nested message loop while the main state was borrowed.
-        APP.with_borrow_mut(|s| s.as_mut().unwrap().receive_update());
+        APP.with_borrow_mut(|s| {
+            let app = s.as_mut().unwrap();
+            app.receive_update();
+            if app.tab().pdf.is_some() {
+                app.reader_events();
+            }
+        });
         if msg.message == WM_KEYDOWN
             && APP.with_borrow_mut(|s| s.as_mut().unwrap().key(msg.wParam.0))
         {

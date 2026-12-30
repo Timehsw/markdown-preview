@@ -9,6 +9,10 @@ pub(super) struct Job {
 
 impl App {
     pub(super) fn export_dialog(&mut self, pdf_only: bool) {
+        if self.tab().pdf.is_some() {
+            self.notice("PDF 仅供阅读，请在 Markdown 标签中导出", false);
+            return;
+        }
         if self.exporting.is_some() {
             self.notice("正在导出上一份文档，请稍候", false);
             return;
@@ -129,7 +133,7 @@ impl App {
                     MessageBoxW(
                         Some(self.hwnd),
                         &HSTRING::from(msg),
-                        w!("MarkLite · 导出提醒"),
+                        w!("DuoLeaf 双叶 · 导出提醒"),
                         MB_ICONWARNING,
                     );
                 }

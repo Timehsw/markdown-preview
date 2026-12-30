@@ -3,6 +3,7 @@ pub mod export;
 pub mod installer;
 pub mod markdown;
 pub mod mermaid;
+pub mod pdf;
 pub mod render;
 pub mod theme;
 pub mod updater;

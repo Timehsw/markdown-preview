@@ -1,6 +1,11 @@
-//! Title strip, drawn in device-independent units. All icons are stroked paths;
-//! no icon font or additional bitmap cache is needed.
+//! Shared title strip, drawn in device-independent units. The mark uses the
+//! same artwork as the executable. Action icons are resolution-independent.
 use super::*;
+use crate::pdf::{Action, Zoom};
+use windows::Win32::Graphics::Direct2D::{
+    Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D_SIZE_U},
+    D2D1_BITMAP_PROPERTIES,
+};
 use windows::Win32::UI::WindowsAndMessaging::IsZoomed;
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> FRect {
@@ -9,7 +14,6 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> FRect {
 
 #[derive(Clone, Copy)]
 enum Icon {
-    Mark,
     New,
     Open,
     Down,
@@ -23,6 +27,66 @@ enum Icon {
     Close,
     Refresh,
     File,
+    Prev,
+    Next,
+    Plus,
+}
+
+// Markdown keeps its original hit targets. In reader mode, share the first
+// three actions and the last theme picker, and replace the controls between.
+struct ReadingStrip {
+    toc: FRect,
+    page: FRect,
+    zoom: FRect,
+    fit: FRect,
+    step: f32,
+    adjust: f32,
+}
+
+impl ReadingStrip {
+    fn new(right: f32) -> Self {
+        let narrow = right + 3. * CAPTION_W < 900.;
+        let (toc_w, step, page_w, adjust, percent_w, fit_w, gap) = if narrow {
+            (30., 22., 72., 22., 46., 84., 8.)
+        } else {
+            (62., 26., 82., 28., 54., 92., 10.)
+        };
+        let fit = rect(right - 128. - fit_w, 8., fit_w, 28.);
+        let zoom_w = adjust * 2. + percent_w;
+        let zoom = rect(fit.x - gap - zoom_w, 8., zoom_w, 28.);
+        let nav_w = step * 2. + page_w;
+        let page = rect(zoom.x - gap - nav_w, 8., nav_w, 28.);
+        let toc = rect(
+            page.x - toc_w - if narrow { 6. } else { 8. },
+            8.,
+            toc_w,
+            28.,
+        );
+        Self {
+            toc,
+            page,
+            zoom,
+            fit,
+            step,
+            adjust,
+        }
+    }
+}
+
+// A premultiplied bitmap is required by the Direct2D software target.
+const fn brand_pixels() -> [u8; 4096] {
+    let src = include_bytes!("../../assets/icon_32.rgba");
+    let mut dst = [0u8; 4096];
+    let mut i = 0;
+    while i < dst.len() {
+        let a = src[i + 3] as u16;
+        dst[i] = ((src[i + 2] as u16 * a + 127) / 255) as u8;
+        dst[i + 1] = ((src[i + 1] as u16 * a + 127) / 255) as u8;
+        dst[i + 2] = ((src[i] as u16 * a + 127) / 255) as u8;
+        dst[i + 3] = a as u8;
+        i += 4;
+    }
+    dst
 }
 
 // Title-bar dimensions are in client-area DIPs, not outer window pixels.
@@ -87,21 +151,11 @@ unsafe fn icon(
         }
     };
     match kind {
-        Icon::Mark => {
-            for pair in [(1., 13.), (1., 3.), (6., 9.), (11., 3.), (11., 13.)].windows(2) {
-                draw_line(
-                    rt,
-                    b,
-                    x + pair[0].0,
-                    y + pair[0].1,
-                    x + pair[1].0,
-                    y + pair[1].1,
-                    2.,
-                    c,
-                );
-            }
-            line(15., 3., 15., 12.);
-            path(&[(12.5, 10.), (15., 13.), (17.5, 10.)]);
+        Icon::Prev => path(&[(10., 3.), (5., 8.), (10., 13.)]),
+        Icon::Next => path(&[(6., 3.), (11., 8.), (6., 13.)]),
+        Icon::Plus => {
+            line(3., 8., 13., 8.);
+            line(8., 3., 8., 13.);
         }
         Icon::New | Icon::File => {
             path(&[
@@ -200,6 +254,250 @@ unsafe fn icon(
 }
 
 impl NativeRenderer {
+    pub(super) unsafe fn draw_brand(&mut self, rt: &ID2D1DCRenderTarget, r: FRect) {
+        // Reserved non-path key; suspend() drops this bitmap with its device.
+        const KEY: &str = "\0duoleaf:brand";
+        if !self.images.contains_key(KEY) {
+            static PIXELS: [u8; 4096] = brand_pixels();
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+            };
+            if let Ok(bitmap) = rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: 32,
+                    height: 32,
+                },
+                Some(PIXELS.as_ptr().cast()),
+                128,
+                &props,
+            ) {
+                self.images.insert(
+                    KEY.into(),
+                    CachedImage::Loaded {
+                        bitmap,
+                        w: 32.,
+                        h: 32.,
+                    },
+                );
+            }
+        }
+        if let Some(CachedImage::Loaded { bitmap, .. }) = self.images.get(KEY) {
+            rt.DrawBitmap(
+                bitmap,
+                Some(&r.to_d2d()),
+                1.,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+
+    unsafe fn draw_reading_controls(
+        &mut self,
+        rt: &ID2D1DCRenderTarget,
+        b: &ID2D1SolidColorBrush,
+        st: &PaintState<'_>,
+        layout: &ReadingStrip,
+        pdf: &crate::pdf::View,
+    ) {
+        let p = st.palette;
+        let hover = |r: FRect| st.hover_pos.is_some_and(|(x, y)| r.contains(x, y));
+        let number = pdf.page_number();
+        let count = pdf.page_count();
+        let ready = count != 0;
+        let page = if !ready {
+            "— / —".into()
+        } else if count > 99999 {
+            number.to_string()
+        } else if count > 9999 {
+            format!("{number}/{count}")
+        } else {
+            format!("{number} / {count}")
+        };
+        let zoom = if ready {
+            format!("{}%", pdf.percent())
+        } else {
+            "—".into()
+        };
+        for (group, button_w, label, action, buttons) in [
+            (
+                layout.page,
+                layout.step,
+                page,
+                Action::GoTo,
+                [
+                    (Icon::Prev, Action::Prev, number > 1),
+                    (Icon::Next, Action::Next, number < count),
+                ],
+            ),
+            (
+                layout.zoom,
+                layout.adjust,
+                zoom,
+                Action::Actual,
+                [
+                    (Icon::Min, Action::ZoomOut, ready),
+                    (Icon::Plus, Action::ZoomIn, ready),
+                ],
+            ),
+        ] {
+            fill_round_rect(rt, b, group, 7., p.seg_track_bg);
+            let field = rect(group.x + button_w, 10., group.w - button_w * 2., 24.);
+            fill_round_rect(
+                rt,
+                b,
+                field,
+                5.,
+                if ready && hover(field) {
+                    p.accent_soft
+                } else {
+                    p.seg_active_bg
+                },
+            );
+            let font = if label.chars().count() > 9 {
+                &self.fmt_ui_small
+            } else {
+                &self.fmt_ui
+            };
+            if let Some(text) = pdf.entry.as_deref().filter(|_| action == Action::GoTo) {
+                let valid =
+                    text.is_empty() || text.parse::<u32>().is_ok_and(|n| n > 0 && n <= count);
+                let ink = if valid { p.accent } else { rgb(0xC33732) };
+                fill_round_rect(rt, b, field, 5., p.seg_active_bg);
+                stroke_round_rect(rt, b, field, 5., 1.25, ink);
+                let suffix = format!(" / {count}");
+                let tw = measure_single_line_width(&self.dwrite, &self.fmt_ui, text).max(3.);
+                let sw = measure_single_line_width(&self.dwrite, &self.fmt_ui_small, &suffix);
+                let show_total = tw + sw + 15. <= field.w;
+                let left = field.x + (field.w - tw - if show_total { sw + 4. } else { 0. }) / 2.;
+                if pdf.selected {
+                    fill_round_rect(
+                        rt,
+                        b,
+                        rect(left - 2., field.y + 3., tw + 4., 18.),
+                        2.,
+                        p.accent_soft,
+                    );
+                } else {
+                    draw_line(
+                        rt,
+                        b,
+                        left + tw + 1.,
+                        field.y + 5.,
+                        left + tw + 1.,
+                        field.y + 19.,
+                        1.,
+                        ink,
+                    );
+                }
+                draw_centered_text(
+                    rt,
+                    b,
+                    &self.fmt_ui,
+                    text,
+                    rect(left - 1., field.y, tw + 2., field.h),
+                    ink,
+                );
+                if show_total {
+                    draw_centered_text(
+                        rt,
+                        b,
+                        &self.fmt_ui_small,
+                        &suffix,
+                        rect(left + tw + 3., field.y, sw + 3., field.h),
+                        p.ui_muted,
+                    );
+                }
+            } else {
+                draw_centered_text(
+                    rt,
+                    b,
+                    font,
+                    &label,
+                    field,
+                    if ready && hover(field) {
+                        p.accent
+                    } else {
+                        p.ui_text
+                    },
+                );
+            }
+            if ready {
+                self.ui_hits.push(HitZone {
+                    rect: field,
+                    hit: UiHit::Pdf(action),
+                });
+            }
+            for (idx, (glyph, action, enabled)) in buttons.into_iter().enumerate() {
+                let x = if idx == 0 {
+                    group.x
+                } else {
+                    group.x + group.w - button_w
+                };
+                let r = rect(x, 8., button_w, 28.);
+                let hot = enabled && hover(r);
+                if hot {
+                    fill_round_rect(
+                        rt,
+                        b,
+                        rect(x + 2., 10., button_w - 4., 24.),
+                        5.,
+                        p.seg_active_bg,
+                    );
+                }
+                let mut color = if hot { p.accent } else { p.ui_text };
+                if !enabled {
+                    color.a = 0.28;
+                }
+                icon(rt, b, glyph, x + (button_w - 16.) / 2., 14., color);
+                if enabled {
+                    self.ui_hits.push(HitZone {
+                        rect: r,
+                        hit: UiHit::Pdf(action),
+                    });
+                }
+            }
+        }
+        fill_round_rect(rt, b, layout.fit, 7., p.seg_track_bg);
+        let w = (layout.fit.w - 4.) / 2.;
+        for (i, (label, action, zoom)) in [
+            ("适宽", Action::FitWidth, Zoom::Width),
+            ("整页", Action::FitPage, Zoom::Page),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = rect(layout.fit.x + 2. + i as f32 * w, 10., w, 24.);
+            let active = pdf.zoom() == zoom;
+            if active || hover(r) {
+                fill_round_rect(rt, b, r, 5., p.seg_active_bg);
+            }
+            draw_centered_text(
+                rt,
+                b,
+                if active {
+                    &self.fmt_ui_bold
+                } else {
+                    &self.fmt_ui
+                },
+                label,
+                r,
+                if active { p.accent } else { p.ui_muted },
+            );
+            if ready {
+                self.ui_hits.push(HitZone {
+                    rect: r,
+                    hit: UiHit::Pdf(action),
+                });
+            }
+        }
+    }
+
     pub(super) unsafe fn draw_toolbar(
         &mut self,
         rt: &ID2D1DCRenderTarget,
@@ -211,14 +509,13 @@ impl NativeRenderer {
         let hover = |r: FRect| st.hover_pos.is_some_and(|(x, y)| r.contains(x, y));
         fill_rect(rt, b, rect(0., 0., width, TOOLBAR_H), p.toolbar_bg);
         let strip = FileStrip::new(width);
-        fill_round_rect(rt, b, rect(12., 10., 24., 24.), 6., p.accent);
-        icon(rt, b, Icon::Mark, 15., 14., rgb(0xffffff));
+        self.draw_brand(rt, rect(12., 10., 24., 24.));
         if !strip.compact {
             draw_centered_text(
                 rt,
                 b,
                 &self.fmt_ui_bold,
-                "MarkLite",
+                "DuoLeaf",
                 rect(41., 0., 59., 44.),
                 p.ui_text,
             );
@@ -234,7 +531,8 @@ impl NativeRenderer {
             p.chrome_border,
         );
         // Keep all labels and a draggable gap even at 820 DIP outer width.
-        for (kind, label, hit, r) in strip.actions() {
+        let pdf = st.pdf.is_some();
+        for (kind, label, hit, r) in strip.actions().take(if pdf { 3 } else { 6 }) {
             let (x, w) = (r.x, r.w);
             let hot = hover(r);
             let dirty =
@@ -265,7 +563,8 @@ impl NativeRenderer {
         }
         // Leave a draggable gap between file actions and the reading controls.
         let right = width - 3. * CAPTION_W;
-        let toc = strip.toc;
+        let reader = st.pdf.map(|_| ReadingStrip::new(right));
+        let toc = reader.as_ref().map_or(strip.toc, |layout| layout.toc);
         let mut cx = toc.x;
         let fg = if st.toc_visible { p.accent } else { p.ui_muted };
         if hover(toc) {
@@ -287,6 +586,10 @@ impl NativeRenderer {
             hit: UiHit::BtnToc,
         });
         cx += toc.w + 4.;
+        if let (Some(layout), Some(view)) = (&reader, st.pdf) {
+            self.draw_reading_controls(rt, b, st, layout, view);
+            cx = layout.fit.x + layout.fit.w;
+        }
         for (i, (label, active, hit, w)) in [
             (
                 "同屏",
@@ -321,6 +624,7 @@ impl NativeRenderer {
         ]
         .into_iter()
         .enumerate()
+        .skip(if pdf { 3 } else { 0 })
         {
             if i == 0 || i == 3 {
                 if i == 3 {
@@ -420,6 +724,20 @@ impl NativeRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_keeps_page_and_zoom_fields_clear_of_window_controls() {
+        for width in 800..=1500 {
+            let strip = FileStrip::new(width as f32);
+            let open = strip.actions().nth(2).unwrap().3;
+            let right = width as f32 - 3. * CAPTION_W;
+            let reader = ReadingStrip::new(right);
+            assert!(reader.toc.x - open.x - open.w >= 40., "width={width}");
+            assert!(reader.page.w - reader.step * 2. >= 72.);
+            assert!(reader.zoom.w - reader.adjust * 2. >= 46.);
+            assert!(reader.fit.x + reader.fit.w + 10. + 106. <= right - 12.);
+        }
+    }
 
     #[test]
     fn export_keeps_a_drag_target_at_every_breakpoint() {
